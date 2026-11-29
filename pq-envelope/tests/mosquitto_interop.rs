@@ -100,9 +100,14 @@ fn make_pki(env: &Env) {
             "srv-pq",
             "mldsa65",
             "serverAuth",
-            "subjectAltName=DNS:localhost",
+            "subjectAltName=DNS:localhost,IP:127.0.0.1",
         ),
-        ("srv-ec", "ec", "serverAuth", "subjectAltName=DNS:localhost"),
+        (
+            "srv-ec",
+            "ec",
+            "serverAuth",
+            "subjectAltName=DNS:localhost,IP:127.0.0.1",
+        ),
         ("cli-pq", "mldsa65", "clientAuth", ""),
         ("cli-ec", "ec", "clientAuth", ""),
     ] {
@@ -187,7 +192,10 @@ fn mosquitto(env: &Env, name: &str, conf: &str, ossl_conf: Option<&str>, port: u
     let user = if is_root { "user root\n" } else { "" };
     std::fs::write(
         &path,
-        format!("{user}log_type error\nlog_type warning\n{conf}"),
+        format!(
+            "{user}log_dest file {}\nlog_type all\n{conf}",
+            env.p(&format!("{name}.log"))
+        ),
     )
     .unwrap();
     let mut c = Command::new(env.bin("mosquitto"));
@@ -991,7 +999,7 @@ async fn rumqtt_interoperates_with_mosquitto_post_quantum() {
         "m-bridge",
         &format!(
             "listener {m_bridge} 127.0.0.1\nallow_anonymous true\n\
-             connection to-rumqttd\naddress localhost:{r_pq}\ntopic fleet/# out 1\n\
+             connection to-rumqttd\naddress 127.0.0.1:{r_pq}\ntopic fleet/# out 1\n\
              bridge_protocol_version mqttv311\ntry_private false\nbridge_cafile {}\nbridge_certfile {}\nbridge_keyfile {}\n\
              bridge_tls_version tlsv1.3\nbridge_insecure false\ncleansession true\nrestart_timeout 1\n",
             env.p("ca.pem"),
@@ -1027,6 +1035,14 @@ async fn rumqtt_interoperates_with_mosquitto_post_quantum() {
         }
     }
     println!("[bridge] mosquitto bridge (pq.cnf) -> rumqttd post-quantum-only: {got:?}");
+    if got.is_none() {
+        let log = std::fs::read_to_string(env.dir.join("m-bridge.log")).unwrap_or_default();
+        let tail: Vec<&str> = log.lines().rev().take(25).collect();
+        println!(
+            "[bridge] m-bridge.log (last lines, newest first):\n{}",
+            tail.join("\n")
+        );
+    }
     assert_eq!(
         got,
         Some(("fleet/cam-9/status".to_string(), b"online".to_vec()))
