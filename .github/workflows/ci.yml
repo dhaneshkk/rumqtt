@@ -8,6 +8,7 @@ on:
       - 'Cargo.*'
       - '*/Cargo.*'
       - '.github/workflows/*'
+      - 'pq-envelope/interop/**'
   push:
     branches:
       - main
@@ -89,6 +90,52 @@ jobs:
           file: ./coverage.lcov
           parallel: true
           flag-name: run-${{ matrix.os }}-cargo
+
+  mosquitto-interop:
+    name: Interop with Eclipse Mosquitto (post-quantum TLS)
+    runs-on: ubuntu-latest
+    env:
+      PQ_INTEROP: /opt/pq-interop
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ runner.os }}-cargo
+
+      - name: Cache OpenSSL + Mosquitto build
+        id: pq-interop-cache
+        uses: actions/cache@v4
+        with:
+          path: /opt/pq-interop
+          key: pq-interop-${{ runner.os }}-${{ hashFiles('pq-envelope/interop/build-mosquitto.sh') }}
+
+      - name: Build OpenSSL (ML-KEM / ML-DSA) and Mosquitto from source
+        if: steps.pq-interop-cache.outputs.cache-hit != 'true'
+        run: sudo mkdir -p "$PQ_INTEROP" && sudo chown "$USER" "$PQ_INTEROP" && pq-envelope/interop/build-mosquitto.sh "$PQ_INTEROP"
+
+      - name: rumqtt <-> Mosquitto interop (PQ TLS, ML-DSA logins, bridges, Layer 2 payloads)
+        env:
+          LD_LIBRARY_PATH: /opt/pq-interop/openssl/lib
+          OPENSSL_BIN: /opt/pq-interop/openssl/bin/openssl
+          MOSQUITTO_PREFIX: /opt/pq-interop/mosquitto
+        run: cargo test -p rumqtt-pq-envelope --test mosquitto_interop -- --nocapture
+
+      # Public broker run by the Mosquitto project. Informational only: a third-party service
+      # can be down or change its TLS setup at any time, so it never fails the build.
+      - name: Smoke test against test.mosquitto.org (informational)
+        continue-on-error: true
+        env:
+          LD_LIBRARY_PATH: /opt/pq-interop/openssl/lib
+        run: |
+          curl -fsSL https://test.mosquitto.org/ssl/mosquitto.org.crt -o mosquitto.org.crt
+          echo "--- what test.mosquitto.org:8883 negotiates with OpenSSL 3.6 defaults"
+          /opt/pq-interop/openssl/bin/openssl s_client -connect test.mosquitto.org:8883 \
+            -CAfile mosquitto.org.crt -brief </dev/null 2>&1 | grep -E "Protocol|group|Temp Key|Signature type|Verification" || true
+          echo "--- rumqttc example restricted to X25519MLKEM768 (fails if the server has no ML-KEM)"
+          timeout 60 cargo run -q -p rumqttc --example tls_post_quantum -- test.mosquitto.org 8883 mosquitto.org.crt
 
   finish-coverage:
     needs: [test]
