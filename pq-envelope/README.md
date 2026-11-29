@@ -45,7 +45,8 @@ signatures   = "post-quantum-only"
 ML-DSA certificates can be issued with rcgen (`PKCS_ML_DSA_65`, `aws_lc_rs` feature) or
 OpenSSL >= 3.5 (`openssl req -newkey mldsa65 ...`). Client side:
 `rumqttc/examples/tls_post_quantum.rs` (`PQ_AUTH=1` for ML-DSA-only verification).
-For Mosquitto (OpenSSL >= 3.5) see `broker/mosquitto.conf` + `broker/openssl-pq.cnf`.
+For Mosquitto (OpenSSL >= 3.5) see `broker/mosquitto.conf` + `broker/openssl-pq.cnf`
+and [Interop with Eclipse Mosquitto](#interop-with-eclipse-mosquitto) below.
 
 ## Layer 2
 
@@ -135,6 +136,50 @@ let ops = dir.recipient("ops-dashboard").unwrap();           // look up recipien
 * Private keys persist with `Sender::to_pkcs8` / `from_pkcs8`,
   `RecipientKeys::to_secret_bytes` / `from_secret_bytes`, `TrustAnchor::to_pkcs8`.
 
+## Interop with Eclipse Mosquitto
+
+`tests/mosquitto_interop.rs` runs rumqtt against [Mosquitto](https://mosquitto.org/) 2.1.4
+built on OpenSSL 3.6.5. The PKI is made by OpenSSL (ML-DSA-65 CA, ML-DSA-65 and ECDSA
+leaves), so it also proves rustls reads OpenSSL's ML-DSA keys and certificates. It skips
+unless `MOSQUITTO_PREFIX` and `OPENSSL_BIN` are set; CI builds both with
+`interop/build-mosquitto.sh` (job `mosquitto-interop`).
+
+```sh
+pq-envelope/interop/build-mosquitto.sh /opt/pq-interop     # ~4 min
+export LD_LIBRARY_PATH=/opt/pq-interop/openssl/lib
+export OPENSSL_BIN=/opt/pq-interop/openssl/bin/openssl MOSQUITTO_PREFIX=/opt/pq-interop/mosquitto
+cargo test -p rumqtt-pq-envelope --test mosquitto_interop -- --nocapture
+```
+
+| Area | Result |
+|---|---|
+| Negotiated (observed with `openssl s_client`) | rumqttd `post-quantum-only` and Mosquitto + `openssl-pq.cnf`: `X25519MLKEM768`, ML-DSA-65, ML-DSA-only certificate request. Stock OpenSSL 3.6: prefers `X25519MLKEM768`, still accepts classical |
+| Connection policy, both directions | 15 cases, rumqttc -> Mosquitto and `mosquitto_pub` -> rumqttd (MQTT 3.1.1 and 5): TP=10 TN=5, **MCC = 1.0** |
+| Data | `mosquitto_pub` -> rumqttd -> rumqttc and rumqttc -> Mosquitto -> `mosquitto_sub`, byte-exact |
+| Layer 2 through Mosquitto | HPKE envelope (4,496 B) and its MQTT 5 user properties forwarded intact; session mode with a retained group handshake, late joiner and 109 B frame |
+| Bridges | rumqttd bridge -> Mosquitto and Mosquitto bridge -> rumqttd, both post-quantum-only with ML-DSA mutual TLS |
+
+Findings:
+
+* **Mosquitto has no key-exchange or signature directives.** Post-quantum-only comes from
+  OpenSSL's system config: `OPENSSL_CONF=openssl-pq.cnf` with `Groups = X25519MLKEM768` and
+  `SignatureAlgorithms = mldsa65:mldsa87:mldsa44` (the test loads the shipped file).
+  Without it, OpenSSL >= 3.5 behaves like rumqttd's `prefer-post-quantum`.
+* **Fixed in rumqttd:** the bridge sent SUBSCRIBE with packet identifier 0, which
+  MQTT 3.1.1 §2.3.1 forbids; Mosquitto dropped the bridge as a "malformed packet"
+  (rumqttd-to-rumqttd bridging never noticed). It now uses a non-zero identifier.
+* **Mosquitto bridging into rumqttd needs `try_private false`.** By default Mosquitto marks
+  bridge CONNECTs with protocol level 0x84, which rumqttd rejects as
+  `InvalidProtocolLevel(132)`.
+* Stock Mosquitto packages built on OpenSSL < 3.5 (e.g. Ubuntu 24.04's 3.0) have no
+  ML-KEM or ML-DSA: they negotiate classical X25519 with rumqttd `default` listeners and
+  are refused by `post-quantum-only` ones.
+* **Public broker** (CI, informational, never fails the build): `test.mosquitto.org:8883`
+  negotiates `X25519MLKEM768` with OpenSSL 3.6 (RSA-PSS certificate), i.e. it already
+  offers post-quantum key exchange. Its `mosquitto.org.crt` CA is an X.509 **v1**
+  certificate, which rustls/webpki rejects (`UnsupportedCertVersion`), so rumqttc should use
+  port 8886 (Let's Encrypt, v3 chain); CI checks that a PQ-only rumqttc client connects there.
+
 ## Verification
 
 `cargo test -p rumqtt-pq-envelope` (all asserted, MCC with "accept" as positive class):
@@ -148,6 +193,7 @@ let ops = dir.recipient("ops-dashboard").unwrap();           // look up recipien
 | `session_e2e_v5` | retained group handshake, 3 readers incl. late joiner, retained frame, publisher reboot, replayed handshake | pass |
 | `pq_logins` | ML-DSA-65 mutual TLS; ECDSA client/server refused under `signatures = "post-quantum-only"`; misconfigured listener never binds | pass |
 | `pq_bridge_ws` | bridge end to end over PQ-only ML-DSA mTLS between two brokers; bridge refuses classical-only key exchange, ECDSA server certs and an ECDSA client key under `post-quantum-only`; secure websockets enforce both policies | pass |
+| `mosquitto_interop` | rumqtt <-> Eclipse Mosquitto 2.1.4 / OpenSSL 3.6.5 (see above); skipped without `MOSQUITTO_PREFIX` | MCC 1.0 |
 
 `lean lean/HybridCombiner.lean` (Lean 4 core, no Mathlib, no `sorry`, axioms printed):
 combiner injectivity in each secret (TLS hybrid and X-Wing's context), KDF binding,

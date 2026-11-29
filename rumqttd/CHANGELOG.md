@@ -34,6 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Deprecated
 ### Removed
 ### Fixed 
+- Bridge: SUBSCRIBE to the remote broker used packet identifier 0, which MQTT 3.1.1
+  §2.3.1 / MQTT 5 §2.2.1 forbid; strict brokers such as Mosquitto closed the bridge as a
+  malformed packet. It now uses a non-zero identifier (found by the Mosquitto interop test).
 ### Security
 
 

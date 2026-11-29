@@ -312,20 +312,25 @@ async fn network_init<P: Protocol>(
         _ => return Err(BridgeError::InvalidQos),
     };
 
+    let packet = Packet::Subscribe(bridge_subscribe(&config.sub_path, qos), None);
+    send_and_recv(network, packet, |packet| {
+        matches!(packet, Packet::SubAck(..))
+    })
+    .await
+}
+
+/// The bridge's SUBSCRIBE to the remote broker.
+fn bridge_subscribe(sub_path: &str, qos: QoS) -> Subscribe {
     let filters = vec![protocol::Filter {
-        path: config.sub_path.clone(),
+        path: sub_path.to_owned(),
         qos,
         nolocal: false,
         preserve_retain: false,
         retain_forward_rule: RetainForwardRule::Never,
     }];
-
-    let subscribe = Subscribe { pkid: 0, filters };
-    let packet = Packet::Subscribe(subscribe, None);
-    send_and_recv(network, packet, |packet| {
-        matches!(packet, Packet::SubAck(..))
-    })
-    .await
+    // MQTT 3.1.1 §2.3.1 / MQTT 5 §2.2.1: SUBSCRIBE needs a non-zero packet identifier.
+    // Strict brokers (e.g. Mosquitto) close the connection on pkid 0 as a malformed packet.
+    Subscribe { pkid: 1, filters }
 }
 
 async fn send_and_recv<F: FnOnce(Packet) -> bool, P: Protocol>(
@@ -369,4 +374,18 @@ pub enum BridgeError {
     #[cfg(feature = "use-rustls")]
     #[error("Invalid trust_anchor")]
     NoValidCertInChain,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bridge_subscribe_uses_nonzero_packet_id() {
+        // Regression: pkid 0 made Mosquitto drop the bridge ("malformed packet").
+        let s = bridge_subscribe("remote/#", QoS::AtLeastOnce);
+        assert_ne!(s.pkid, 0);
+        assert_eq!(s.filters.len(), 1);
+        assert_eq!(s.filters[0].path, "remote/#");
+    }
 }
