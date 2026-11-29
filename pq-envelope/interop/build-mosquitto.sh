@@ -29,7 +29,8 @@ git clone -q --depth 1 --branch "$OPENSSL_TAG" https://github.com/openssl/openss
 echo "==> cJSON $CJSON_TAG"
 git clone -q --depth 1 --branch "$CJSON_TAG" https://github.com/DaveGamble/cJSON "$SRC/cjson"
 cmake -S "$SRC/cjson" -B "$SRC/cjson/build" -DCMAKE_INSTALL_PREFIX="$PREFIX/cjson" \
-  -DENABLE_CJSON_TEST=OFF -DBUILD_SHARED_LIBS=ON >/dev/null
+  -DENABLE_CJSON_TEST=OFF -DBUILD_SHARED_LIBS=ON \
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 >/dev/null   # cJSON declares cmake < 3.5; CMake 4 refuses
 cmake --build "$SRC/cjson/build" -j "$JOBS" >/dev/null
 cmake --install "$SRC/cjson/build" >/dev/null
 
