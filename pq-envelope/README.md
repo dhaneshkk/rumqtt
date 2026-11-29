@@ -174,8 +174,11 @@ Findings:
 * Stock Mosquitto packages built on OpenSSL < 3.5 (e.g. Ubuntu 24.04's 3.0) have no
   ML-KEM or ML-DSA: they negotiate classical X25519 with rumqttd `default` listeners and
   are refused by `post-quantum-only` ones.
-* CI also runs an informational smoke test against the public `test.mosquitto.org:8883`
-  (what it negotiates, and whether a PQ-only rumqttc can connect); it never fails the build.
+* **Public broker** (CI, informational, never fails the build): `test.mosquitto.org:8883`
+  negotiates `X25519MLKEM768` with OpenSSL 3.6 (RSA-PSS certificate), i.e. it already
+  offers post-quantum key exchange. Its `mosquitto.org.crt` CA is an X.509 **v1**
+  certificate, which rustls/webpki rejects (`UnsupportedCertVersion`), so rumqttc should use
+  port 8886 (Let's Encrypt, v3 chain); CI checks that a PQ-only rumqttc client connects there.
 
 ## Verification
 

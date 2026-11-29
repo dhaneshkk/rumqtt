@@ -130,12 +130,19 @@ jobs:
         env:
           LD_LIBRARY_PATH: /opt/pq-interop/openssl/lib
         run: |
+          OSSL=/opt/pq-interop/openssl/bin/openssl
           curl -fsSL https://test.mosquitto.org/ssl/mosquitto.org.crt -o mosquitto.org.crt
-          echo "--- what test.mosquitto.org:8883 negotiates with OpenSSL 3.6 defaults"
-          /opt/pq-interop/openssl/bin/openssl s_client -connect test.mosquitto.org:8883 \
-            -CAfile mosquitto.org.crt -brief </dev/null 2>&1 | grep -E "Protocol|group|Temp Key|Signature type|Verification" || true
-          echo "--- rumqttc example restricted to X25519MLKEM768 (fails if the server has no ML-KEM)"
-          timeout 60 cargo run -q -p rumqttc --example tls_post_quantum -- test.mosquitto.org 8883 mosquitto.org.crt
+          curl -fsSL https://letsencrypt.org/certs/isrgrootx1.pem -o isrgrootx1.pem
+          echo "--- test.mosquitto.org:8883 (mosquitto.org CA) with OpenSSL 3.6 defaults"
+          $OSSL s_client -connect test.mosquitto.org:8883 -CAfile mosquitto.org.crt -brief </dev/null 2>&1 \
+            | grep -E "Protocol|group|Temp Key|Signature type|Verification" || true
+          echo "--- test.mosquitto.org:8886 (Let's Encrypt) with OpenSSL 3.6 defaults"
+          $OSSL s_client -connect test.mosquitto.org:8886 -servername test.mosquitto.org -CAfile isrgrootx1.pem -brief </dev/null 2>&1 \
+            | grep -E "Protocol|group|Temp Key|Signature type|Verification" || true
+          # 8883's mosquitto.org CA is an X.509 v1 certificate, which rustls/webpki rejects
+          # (UnsupportedCertVersion); 8886 uses a v3 Let's Encrypt chain.
+          echo "--- rumqttc example restricted to X25519MLKEM768 against :8886"
+          timeout 60 cargo run -q -p rumqttc --example tls_post_quantum -- test.mosquitto.org 8886 isrgrootx1.pem
 
   finish-coverage:
     needs: [test]
