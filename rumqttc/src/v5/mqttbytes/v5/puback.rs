@@ -172,6 +172,11 @@ impl PubAckProperties {
             }
         }
 
+        // A property may not straddle the declared property length.
+        if cursor != properties_len {
+            return Err(Error::MalformedPacket);
+        }
+
         Ok(Some(PubAckProperties {
             reason_string,
             user_properties,

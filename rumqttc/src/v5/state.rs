@@ -1,15 +1,18 @@
 use super::mqttbytes::v5::{
-    ConnAck, ConnectReturnCode, Disconnect, DisconnectReasonCode, Packet, PingReq, PubAck,
-    PubAckReason, PubComp, PubCompReason, PubRec, PubRecReason, PubRel, PubRelReason, Publish,
-    SubAck, Subscribe, SubscribeReasonCode, UnsubAck, UnsubAckReason, Unsubscribe,
+    Auth, AuthReasonCode, ConnAck, ConnectReturnCode, Disconnect, DisconnectReasonCode, Packet,
+    PingReq, PubAck, PubAckReason, PubComp, PubCompReason, PubRec, PubRecReason, PubRel,
+    PubRelReason, Publish, SubAck, Subscribe, SubscribeReasonCode, UnsubAck, UnsubAckReason,
+    Unsubscribe,
 };
 use super::mqttbytes::{self, Error as MqttError, QoS};
 
-use super::{Event, Incoming, Outgoing, Request};
+use super::{AuthManager, Event, Incoming, Outgoing, Request};
+use crate::ack_order::AckOrder;
 
 use bytes::Bytes;
 use fixedbitset::FixedBitSet;
 use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::{io, time::Instant};
 
 /// Errors during state handling
@@ -55,6 +58,8 @@ pub enum StateError {
     ConnFail { reason: ConnectReturnCode },
     #[error("Connection closed by peer abruptly")]
     ConnectionAborted,
+    #[error("Enhanced authentication failed: {0}")]
+    AuthError(String),
 }
 
 impl From<mqttbytes::Error> for StateError {
@@ -110,6 +115,15 @@ pub struct MqttState {
     pub(crate) max_outgoing_inflight: u16,
     /// Upper limit on the maximum number of allowed inflight QoS1 & QoS2 requests
     max_outgoing_inflight_upper_limit: u16,
+    /// Manual PUBACKs released in arrival order ([MQTT-4.6.0-2])
+    puback_order: AckOrder<PubAck>,
+    /// Manual PUBRECs released in arrival order ([MQTT-4.6.0-3])
+    pubrec_order: AckOrder<PubRec>,
+    /// Extra packets to write after the one returned by `handle_outgoing_packet`
+    /// (acks released together with a held earlier ack)
+    pub(crate) extra_outgoing: VecDeque<Packet>,
+    /// Enhanced authentication handler (MQTT 5 §4.12)
+    pub(crate) auth_manager: Option<Arc<Mutex<dyn AuthManager>>>,
 }
 
 impl MqttState {
@@ -137,6 +151,10 @@ impl MqttState {
             broker_topic_alias_max: 0,
             max_outgoing_inflight: max_inflight,
             max_outgoing_inflight_upper_limit: max_inflight,
+            puback_order: AckOrder::default(),
+            pubrec_order: AckOrder::default(),
+            extra_outgoing: VecDeque::new(),
+            auth_manager: None,
         }
     }
 
@@ -145,7 +163,9 @@ impl MqttState {
         let mut pending = Vec::with_capacity(100);
         // remove and collect pending publishes
         for publish in self.outgoing_pub.iter_mut() {
-            if let Some(publish) = publish.take() {
+            if let Some(mut publish) = publish.take() {
+                // Already sent once: the retransmission must carry DUP = 1 ([MQTT-3.3.1-1]).
+                publish.dup = true;
                 let request = Request::Publish(publish);
                 pending.push(request);
             }
@@ -160,6 +180,10 @@ impl MqttState {
 
         // remove packed ids of incoming qos2 publishes
         self.incoming_pub.clear();
+        // the server retransmits unacknowledged publishes; their acks start over
+        self.puback_order.clear();
+        self.pubrec_order.clear();
+        self.extra_outgoing.clear();
 
         self.await_pingresp = false;
         self.collision_ping_count = 0;
@@ -188,6 +212,7 @@ impl MqttState {
             }
             Request::PubAck(puback) => self.outgoing_puback(puback)?,
             Request::PubRec(pubrec) => self.outgoing_pubrec(pubrec)?,
+            Request::Auth(auth) => self.outgoing_auth(auth)?,
             _ => unimplemented!(),
         };
 
@@ -216,6 +241,7 @@ impl MqttState {
             Incoming::PubComp(pubcomp) => self.handle_incoming_pubcomp(pubcomp)?,
             Incoming::ConnAck(connack) => self.handle_incoming_connack(connack)?,
             Incoming::Disconnect(disconn) => self.handle_incoming_disconn(disconn)?,
+            Incoming::Auth(auth) => self.handle_incoming_auth(auth)?,
             _ => {
                 error!("Invalid incoming packet = {:?}", packet);
                 return Err(StateError::WrongPacket);
@@ -333,6 +359,7 @@ impl MqttState {
                     let puback = PubAck::new(publish.pkid, None);
                     return self.outgoing_puback(puback);
                 }
+                self.puback_order.expect(publish.pkid);
                 Ok(None)
             }
             QoS::ExactlyOnce => {
@@ -343,6 +370,7 @@ impl MqttState {
                     let pubrec = PubRec::new(pkid, None);
                     return self.outgoing_pubrec(pubrec);
                 }
+                self.pubrec_order.expect(pkid);
                 Ok(None)
             }
         }
@@ -537,19 +565,72 @@ impl MqttState {
     }
 
     fn outgoing_puback(&mut self, puback: PubAck) -> Result<Option<Packet>, StateError> {
-        let pkid = puback.pkid;
-        let event = Event::Outgoing(Outgoing::PubAck(pkid));
-        self.events.push_back(event);
-
-        Ok(Some(Packet::PubAck(puback)))
+        let released = if self.manual_acks {
+            self.puback_order.release(puback.pkid, puback)
+        } else {
+            vec![puback]
+        };
+        let mut packets = Vec::with_capacity(released.len());
+        for puback in released {
+            self.events
+                .push_back(Event::Outgoing(Outgoing::PubAck(puback.pkid)));
+            packets.push(Packet::PubAck(puback));
+        }
+        Ok(self.first_and_queue(packets))
     }
 
     fn outgoing_pubrec(&mut self, pubrec: PubRec) -> Result<Option<Packet>, StateError> {
-        let pkid = pubrec.pkid;
-        let event = Event::Outgoing(Outgoing::PubRec(pkid));
-        self.events.push_back(event);
+        let released = if self.manual_acks {
+            self.pubrec_order.release(pubrec.pkid, pubrec)
+        } else {
+            vec![pubrec]
+        };
+        let mut packets = Vec::with_capacity(released.len());
+        for pubrec in released {
+            self.events
+                .push_back(Event::Outgoing(Outgoing::PubRec(pubrec.pkid)));
+            packets.push(Packet::PubRec(pubrec));
+        }
+        Ok(self.first_and_queue(packets))
+    }
 
-        Ok(Some(Packet::PubRec(pubrec)))
+    /// Return the first packet to write now; queue the rest in `extra_outgoing`.
+    fn first_and_queue(&mut self, packets: Vec<Packet>) -> Option<Packet> {
+        let mut packets = packets.into_iter();
+        let first = packets.next();
+        self.extra_outgoing.extend(packets);
+        first
+    }
+
+    fn outgoing_auth(&mut self, auth: Auth) -> Result<Option<Packet>, StateError> {
+        self.events.push_back(Event::Outgoing(Outgoing::Auth));
+        Ok(Some(Packet::Auth(auth)))
+    }
+
+    /// Server AUTH after CONNACK: continue a (re-)authentication or report its success.
+    fn handle_incoming_auth(&mut self, auth: &mut Auth) -> Result<Option<Packet>, StateError> {
+        match auth.code {
+            AuthReasonCode::Success => Ok(None),
+            AuthReasonCode::Continue => {
+                let manager = self.auth_manager.clone().ok_or_else(|| {
+                    StateError::AuthError("server sent AUTH but no AuthManager is set".into())
+                })?;
+                let reply = manager
+                    .lock()
+                    .map_err(|_| StateError::AuthError("AuthManager mutex poisoned".into()))?
+                    .auth_continue(auth.properties.clone())
+                    .map_err(StateError::AuthError)?;
+                let out = Auth {
+                    code: AuthReasonCode::Continue,
+                    properties: reply,
+                };
+                self.outgoing_auth(out)
+            }
+            // [MQTT-3.15.2-1]: only the client may send Re-authenticate.
+            AuthReasonCode::ReAuthentivate => Err(StateError::AuthError(
+                "server sent AUTH with reason Re-authenticate".into(),
+            )),
+        }
     }
 
     /// check when the last control packet/pingreq packet is received and return
@@ -1012,5 +1093,94 @@ mod test {
 
         // should ping
         mqtt.outgoing_ping().unwrap();
+    }
+
+    #[test]
+    fn clean_marks_pending_publishes_as_duplicates() {
+        let mut mqtt = build_mqttstate();
+        let publish = build_outgoing_publish(QoS::ExactlyOnce);
+        mqtt.outgoing_publish(publish).unwrap();
+
+        let pending = mqtt.clean();
+        match &pending[0] {
+            Request::Publish(p) => assert!(p.dup, "retransmission must set DUP"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    fn drain_acks(mqtt: &mut MqttState, first: Option<Packet>) -> Vec<(u16, u8)> {
+        let mut out: Vec<Packet> = first.into_iter().collect();
+        out.extend(mqtt.extra_outgoing.drain(..));
+        out.into_iter()
+            .map(|p| match p {
+                Packet::PubAck(a) => (a.pkid, a.reason as u8),
+                Packet::PubRec(r) => (r.pkid, r.reason as u8),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn manual_pubacks_are_sent_in_arrival_order_with_reasons() {
+        let mut mqtt = build_mqttstate();
+        mqtt.manual_acks = true;
+        for pkid in 1..=3 {
+            mqtt.handle_incoming_publish(&mut build_incoming_publish(QoS::AtLeastOnce, pkid))
+                .unwrap();
+        }
+        let mut nack = PubAck::new(3, None);
+        nack.reason = PubAckReason::QuotaExceeded;
+        let p = mqtt.handle_outgoing_packet(Request::PubAck(nack)).unwrap();
+        assert!(drain_acks(&mut mqtt, p).is_empty());
+        let p = mqtt
+            .handle_outgoing_packet(Request::PubAck(PubAck::new(1, None)))
+            .unwrap();
+        assert_eq!(drain_acks(&mut mqtt, p), vec![(1, 0)]);
+        let p = mqtt
+            .handle_outgoing_packet(Request::PubAck(PubAck::new(2, None)))
+            .unwrap();
+        assert_eq!(
+            drain_acks(&mut mqtt, p),
+            vec![(2, 0), (3, PubAckReason::QuotaExceeded as u8)]
+        );
+    }
+
+    #[test]
+    fn manual_pubrecs_are_sent_in_arrival_order() {
+        let mut mqtt = build_mqttstate();
+        mqtt.manual_acks = true;
+        for pkid in [5, 6] {
+            mqtt.handle_incoming_publish(&mut build_incoming_publish(QoS::ExactlyOnce, pkid))
+                .unwrap();
+        }
+        let p = mqtt
+            .handle_outgoing_packet(Request::PubRec(PubRec::new(6, None)))
+            .unwrap();
+        assert!(drain_acks(&mut mqtt, p).is_empty());
+        let p = mqtt
+            .handle_outgoing_packet(Request::PubRec(PubRec::new(5, None)))
+            .unwrap();
+        assert_eq!(drain_acks(&mut mqtt, p), vec![(5, 0), (6, 0)]);
+    }
+
+    #[test]
+    fn incoming_auth_without_manager_is_an_error() {
+        let mut mqtt = build_mqttstate();
+        let auth = Auth {
+            code: AuthReasonCode::Continue,
+            properties: None,
+        };
+        assert!(matches!(
+            mqtt.handle_incoming_packet(Incoming::Auth(auth)),
+            Err(StateError::AuthError(_))
+        ));
+        let ok = Auth {
+            code: AuthReasonCode::Success,
+            properties: None,
+        };
+        assert!(mqtt
+            .handle_incoming_packet(Incoming::Auth(ok))
+            .unwrap()
+            .is_none());
     }
 }

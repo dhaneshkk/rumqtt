@@ -48,14 +48,9 @@ pub struct Auth {
 
 impl Auth {
     fn len(&self) -> usize {
-        let mut len = 1  // reason code
-                    + 1; // property len
-
-        if let Some(properties) = &self.properties {
-            len += properties.len();
-        }
-
-        len
+        let properties_len = self.properties.as_ref().map_or(0, |p| p.len());
+        // reason code + property length (variable byte integer) + properties
+        1 + len_len(properties_len) + properties_len
     }
 
     pub fn size(&self) -> usize {
@@ -107,22 +102,22 @@ impl AuthProperties {
 
         if let Some(method) = &self.method {
             let m_len = method.len();
-            len += 1 + m_len;
+            len += 1 + 2 + m_len;
         }
 
         if let Some(data) = &self.data {
             let d_len = data.len();
-            len += 1 + len_len(d_len) + d_len;
+            len += 1 + 2 + d_len;
         }
 
         if let Some(reason) = &self.reason {
             let r_len = reason.len();
-            len += 1 + r_len;
+            len += 1 + 2 + r_len;
         }
 
         for (key, value) in self.user_properties.iter() {
             let p_len = key.len() + value.len();
-            len += 1 + p_len;
+            len += 1 + 2 + 2 + p_len;
         }
 
         len
@@ -146,7 +141,7 @@ impl AuthProperties {
             match property(prop)? {
                 PropertyType::AuthenticationMethod => {
                     let method = read_mqtt_string(bytes)?;
-                    cursor += method.len();
+                    cursor += 2 + method.len();
                     props.method = Some(method);
                 }
                 PropertyType::AuthenticationData => {
@@ -156,7 +151,7 @@ impl AuthProperties {
                 }
                 PropertyType::ReasonString => {
                     let reason = read_mqtt_string(bytes)?;
-                    cursor += reason.len();
+                    cursor += 2 + reason.len();
                     props.reason = Some(reason);
                 }
                 PropertyType::UserProperty => {
@@ -167,6 +162,11 @@ impl AuthProperties {
                 }
                 _ => return Err(Error::InvalidPropertyType(prop)),
             }
+        }
+
+        // A property may not straddle the declared property length.
+        if cursor != properties_len {
+            return Err(Error::MalformedPacket);
         }
 
         Ok(Some(props))

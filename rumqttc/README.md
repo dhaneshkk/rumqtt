@@ -84,3 +84,24 @@ out side the library and `Eventloop` is accessible, users can
 
 - Blocking inside the `connection.iter()`/`eventloop.poll()` loop will block
   connection progress.
+
+- With `set_manual_acks(true)` you may call `ack` in any order; PUBACK / PUBREC still
+  leave in the order the PUBLISH packets arrived, as MQTT requires. An ack waits until
+  every earlier one has been given, so acknowledge every QoS 1/2 message (on MQTT 5,
+  `ack_with_reason` can reject one with a reason code instead).
+
+### MQTT 5 enhanced authentication
+
+Implement `rumqttc::v5::AuthManager` and register it with
+`MqttOptions::set_auth_manager`. Every AUTH challenge from the broker, before CONNACK and
+during the session, is passed to `auth_continue`, and its answer is sent back.
+`client.reauth(properties)` starts re-authentication; the broker's final
+`AUTH(Success)` arrives as `Event::Incoming(Packet::Auth(..))`.
+`tests/v5_mock_broker.rs` has a complete challenge-response example.
+
+### Fuzzing
+
+`rumqttc/fuzz` holds cargo-fuzz targets for the v4 / v5 decoders, the topic helpers and
+the rumqttd decoders (`cargo +nightly fuzz run v5_decode`). On stable,
+`cargo test -p rumqttc --test decode_robustness` runs the same properties on generated
+inputs.

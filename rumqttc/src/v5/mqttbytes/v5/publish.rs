@@ -226,7 +226,7 @@ impl PublishProperties {
                 }
                 PropertyType::SubscriptionIdentifier => {
                     let (id_len, id) = length(bytes.iter())?;
-                    cursor += 1 + id_len;
+                    cursor += id_len; // the property byte was counted above
                     bytes.advance(id_len);
                     subscription_identifiers.push(id);
                 }
@@ -237,6 +237,11 @@ impl PublishProperties {
                 }
                 _ => return Err(Error::InvalidPropertyType(prop)),
             }
+        }
+
+        // A property may not straddle the declared property length.
+        if cursor != properties_len {
+            return Err(Error::MalformedPacket);
         }
 
         Ok(Some(PublishProperties {

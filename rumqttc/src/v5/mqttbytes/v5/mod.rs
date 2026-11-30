@@ -1,7 +1,7 @@
 use std::slice::Iter;
 
 pub use self::{
-    auth::Auth,
+    auth::{Auth, AuthProperties, AuthReasonCode},
     codec::Codec,
     connack::{ConnAck, ConnAckProperties, ConnectReturnCode},
     connect::{Connect, ConnectProperties, LastWill, LastWillProperties, Login},
@@ -70,6 +70,15 @@ impl Packet {
             return match packet_type {
                 PacketType::PingReq => Ok(Packet::PingReq(PingReq)),
                 PacketType::PingResp => Ok(Packet::PingResp(PingResp)),
+                // MQTT 5 §3.14.2.1: reason code and properties may be omitted for 0x00.
+                PacketType::Disconnect => Ok(Packet::Disconnect(Disconnect::new(
+                    DisconnectReasonCode::NormalDisconnection,
+                ))),
+                // MQTT 5 §3.15.2.1: remaining length 0 means Success with no properties.
+                PacketType::Auth => Ok(Packet::Auth(Auth {
+                    code: AuthReasonCode::Success,
+                    properties: None,
+                })),
                 _ => Err(Error::PayloadRequired),
             };
         }
@@ -125,6 +134,10 @@ impl Packet {
             PacketType::Disconnect => {
                 let disconnect = Disconnect::read(fixed_header, packet)?;
                 Packet::Disconnect(disconnect)
+            }
+            PacketType::Auth => {
+                let auth = Auth::read(fixed_header, packet)?;
+                Packet::Auth(auth)
             }
         };
 
@@ -199,6 +212,7 @@ pub enum PacketType {
     PingReq,
     PingResp,
     Disconnect,
+    Auth,
 }
 
 #[repr(u8)]
@@ -285,6 +299,7 @@ impl FixedHeader {
             12 => Ok(PacketType::PingReq),
             13 => Ok(PacketType::PingResp),
             14 => Ok(PacketType::Disconnect),
+            15 => Ok(PacketType::Auth),
             _ => Err(Error::InvalidPacketType(num)),
         }
     }
@@ -527,4 +542,146 @@ mod test {
     pub const USER_PROP_KEY: &str = "property";
     #[allow(dead_code)]
     pub const USER_PROP_VAL: &str = "a value thats really long............................................................................................................";
+}
+
+#[cfg(test)]
+mod zero_length_tests {
+    use super::*;
+    use bytes::BytesMut;
+
+    #[test]
+    fn disconnect_with_remaining_length_zero_is_normal() {
+        let mut stream = BytesMut::from(&[0xE0u8, 0x00][..]);
+        match Packet::read(&mut stream, None).unwrap() {
+            Packet::Disconnect(d) => {
+                assert_eq!(d.reason_code, DisconnectReasonCode::NormalDisconnection)
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn auth_with_remaining_length_zero_is_success() {
+        let mut stream = BytesMut::from(&[0xF0u8, 0x00][..]);
+        match Packet::read(&mut stream, None).unwrap() {
+            Packet::Auth(a) => {
+                assert_eq!(a.code, AuthReasonCode::Success);
+                assert!(a.properties.is_none());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn auth_roundtrip() {
+        let auth = Auth {
+            code: AuthReasonCode::Continue,
+            properties: Some(AuthProperties {
+                method: Some("SCRAM-SHA-256".into()),
+                data: Some(bytes::Bytes::from_static(b"client-first")),
+                reason: None,
+                user_properties: vec![],
+            }),
+        };
+        let mut buf = BytesMut::new();
+        Packet::Auth(auth.clone()).write(&mut buf, None).unwrap();
+        match Packet::read(&mut buf, None).unwrap() {
+            Packet::Auth(a) => assert_eq!(a, auth),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod auth_length_tests {
+    use super::*;
+    use bytes::BytesMut;
+
+    #[test]
+    fn auth_with_every_property_roundtrips_and_size_matches() {
+        let auth = Auth {
+            code: AuthReasonCode::ReAuthentivate,
+            properties: Some(AuthProperties {
+                method: Some("ML-DSA-65".into()),
+                data: Some(bytes::Bytes::from(vec![7u8; 300])),
+                reason: Some("rotate".into()),
+                user_properties: vec![("k".into(), "v".into()), ("a".into(), "bb".into())],
+            }),
+        };
+        let mut buf = BytesMut::new();
+        let written = Packet::Auth(auth.clone()).write(&mut buf, None).unwrap();
+        assert_eq!(written, buf.len());
+        assert_eq!(auth.size(), buf.len());
+        match Packet::read(&mut buf, None).unwrap() {
+            Packet::Auth(a) => assert_eq!(a, auth),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(buf.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod disconnect_reason_only_tests {
+    use super::*;
+    use bytes::BytesMut;
+
+    #[test]
+    fn reason_only_disconnect_is_three_bytes_and_roundtrips() {
+        // Found by the v5_decode fuzz target: the encoder wrote an uncounted 0x00.
+        let d = Disconnect::new(DisconnectReasonCode::TopicAliasInvalid);
+        let mut buf = BytesMut::new();
+        Packet::Disconnect(d.clone()).write(&mut buf, None).unwrap();
+        assert_eq!(&buf[..], &[0xE0, 0x01, 0x94]);
+        assert_eq!(d.size(), 3);
+        match Packet::read(&mut buf, None).unwrap() {
+            Packet::Disconnect(got) => assert_eq!(got, d),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(buf.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod subscription_identifier_tests {
+    use super::*;
+    use bytes::BytesMut;
+
+    #[test]
+    fn publish_with_subscription_ids_and_user_property_roundtrips() {
+        // Regression (found by fuzzing): the Subscription Identifier property byte was
+        // counted twice, so the decoder misread the property/payload boundary.
+        let props = PublishProperties {
+            subscription_identifiers: vec![0, 5, 300],
+            user_properties: vec![("k".into(), "v".into())],
+            ..Default::default()
+        };
+        let mut publish = Publish::new("a/b", QoS::AtLeastOnce, vec![1, 2, 3], Some(props));
+        publish.pkid = 9;
+        let mut buf = BytesMut::new();
+        Packet::Publish(publish.clone())
+            .write(&mut buf, None)
+            .unwrap();
+        match Packet::read(&mut buf, None).unwrap() {
+            Packet::Publish(got) => assert_eq!(got, publish),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn subscribe_with_id_roundtrips() {
+        let props = SubscribeProperties {
+            id: Some(77),
+            user_properties: vec![("k".into(), "v".into())],
+        };
+        let mut sub = Subscribe::new(Filter::new("x/#", QoS::AtLeastOnce), Some(props));
+        sub.pkid = 4;
+        let mut buf = BytesMut::new();
+        Packet::Subscribe(sub.clone())
+            .write(&mut buf, None)
+            .unwrap();
+        match Packet::read(&mut buf, None).unwrap() {
+            Packet::Subscribe(got) => assert_eq!(got, sub),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
 }

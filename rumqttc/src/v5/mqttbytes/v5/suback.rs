@@ -146,6 +146,11 @@ impl SubAckProperties {
             }
         }
 
+        // A property may not straddle the declared property length.
+        if cursor != properties_len {
+            return Err(Error::MalformedPacket);
+        }
+
         Ok(Some(SubAckProperties {
             reason_string,
             user_properties,

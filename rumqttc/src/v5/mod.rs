@@ -1,11 +1,11 @@
 use bytes::Bytes;
 use std::fmt::{self, Debug, Formatter};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 #[cfg(feature = "websocket")]
 use std::{
     future::{Future, IntoFuture},
     pin::Pin,
-    sync::Arc,
 };
 
 mod client;
@@ -49,6 +49,25 @@ pub enum Request {
     Unsubscribe(Unsubscribe),
     UnsubAck(UnsubAck),
     Disconnect,
+    /// MQTT 5 AUTH packet, e.g. to start re-authentication (see [`AsyncClient::reauth`]).
+    Auth(Auth),
+}
+
+/// Drives MQTT 5 enhanced authentication (MQTT 5.0 §4.12).
+///
+/// Set the method (and optional initial data) with
+/// [`MqttOptions::set_authentication_method`] / [`MqttOptions::set_authentication_data`] and
+/// install a manager with [`MqttOptions::set_auth_manager`]. Whenever the server sends an AUTH
+/// packet with reason code *Continue authentication* (during CONNECT or a re-authentication),
+/// the event loop calls [`AuthManager::auth_continue`] and sends its answer back as AUTH
+/// *Continue authentication*. An error aborts the exchange.
+pub trait AuthManager: Debug + Send {
+    /// `auth_prop` holds the server's Authentication Method / Data. Return the properties for
+    /// the reply (the method must stay the same, [MQTT-4.12.0-5]).
+    fn auth_continue(
+        &mut self,
+        auth_prop: Option<AuthProperties>,
+    ) -> Result<Option<AuthProperties>, String>;
 }
 
 impl From<Subscribe> for Request {
@@ -112,6 +131,8 @@ pub struct MqttOptions {
     outgoing_inflight_upper_limit: Option<u16>,
     #[cfg(feature = "websocket")]
     request_modifier: Option<RequestModifierFn>,
+    /// Enhanced authentication handler.
+    auth_manager: Option<Arc<Mutex<dyn AuthManager>>>,
 }
 
 impl MqttOptions {
@@ -147,6 +168,7 @@ impl MqttOptions {
             outgoing_inflight_upper_limit: None,
             #[cfg(feature = "websocket")]
             request_modifier: None,
+            auth_manager: None,
         }
     }
 
@@ -528,6 +550,17 @@ impl MqttOptions {
         self.manual_acks
     }
 
+    /// Install the handler for MQTT 5 enhanced authentication challenges.
+    pub fn set_auth_manager(&mut self, auth_manager: Arc<Mutex<dyn AuthManager>>) -> &mut Self {
+        self.auth_manager = Some(auth_manager);
+        self
+    }
+
+    /// The installed enhanced authentication handler, if any.
+    pub fn auth_manager(&self) -> Option<Arc<Mutex<dyn AuthManager>>> {
+        self.auth_manager.clone()
+    }
+
     pub fn network_options(&self) -> NetworkOptions {
         self.network_options.clone()
     }
@@ -742,6 +775,7 @@ impl Debug for MqttOptions {
             .field("conn_timeout", &self.conn_timeout)
             .field("manual_acks", &self.manual_acks)
             .field("connect properties", &self.connect_properties)
+            .field("auth_manager", &self.auth_manager.is_some())
             .finish()
     }
 }

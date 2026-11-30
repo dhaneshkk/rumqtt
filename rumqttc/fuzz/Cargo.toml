@@ -1,0 +1,46 @@
+[package]
+name = "rumqttc-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+bytes = "1"
+rumqttc = { path = "..", default-features = false }
+rumqttd = { path = "../../rumqttd", default-features = false }
+
+# Keep this crate out of the main workspace: it needs nightly + cargo-fuzz.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "v4_decode"
+path = "fuzz_targets/v4_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "v5_decode"
+path = "fuzz_targets/v5_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "topic"
+path = "fuzz_targets/topic.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "broker_decode"
+path = "fuzz_targets/broker_decode.rs"
+test = false
+doc = false
+bench = false

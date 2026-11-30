@@ -3,7 +3,8 @@
 use std::time::Duration;
 
 use super::mqttbytes::v5::{
-    Filter, PubAck, PubRec, Publish, PublishProperties, Subscribe, SubscribeProperties,
+    Auth, AuthProperties, AuthReasonCode, Filter, PubAck, PubAckProperties, PubAckReason, PubRec,
+    PubRecProperties, PubRecReason, Publish, PublishProperties, Subscribe, SubscribeProperties,
     Unsubscribe, UnsubscribeProperties,
 };
 use super::mqttbytes::QoS;
@@ -193,6 +194,57 @@ impl AsyncClient {
         if let Some(ack) = ack {
             self.request_tx.try_send(ack)?;
         }
+        Ok(())
+    }
+
+    /// Acknowledge `publish` with an explicit MQTT 5 reason code and properties, e.g. reject it
+    /// with [`PubAckReason::NotAuthorized`] or [`PubAckReason::PayloadFormatInvalid`]. QoS 1 sends
+    /// PUBACK, QoS 2 sends PUBREC with the same reason code. Only needed with `manual_acks`;
+    /// acks are still sent in the order the publishes arrived ([MQTT-4.6.0-2]).
+    pub async fn ack_with_reason(
+        &self,
+        publish: &Publish,
+        reason: PubAckReason,
+        properties: Option<PubAckProperties>,
+    ) -> Result<(), ClientError> {
+        if let Some(ack) = get_ack_req_with_reason(publish, reason, properties) {
+            self.request_tx.send_async(ack).await?;
+        }
+        Ok(())
+    }
+
+    /// Attempts to send [`ack_with_reason`](Self::ack_with_reason) without waiting.
+    pub fn try_ack_with_reason(
+        &self,
+        publish: &Publish,
+        reason: PubAckReason,
+        properties: Option<PubAckProperties>,
+    ) -> Result<(), ClientError> {
+        if let Some(ack) = get_ack_req_with_reason(publish, reason, properties) {
+            self.request_tx.try_send(ack)?;
+        }
+        Ok(())
+    }
+
+    /// Start MQTT 5 re-authentication (AUTH with reason code 0x19). The server's challenges are
+    /// answered by the [`AuthManager`](super::AuthManager) set in the options; the outcome is
+    /// reported as an incoming AUTH (Success) or a disconnect.
+    pub async fn reauth(&self, properties: Option<AuthProperties>) -> Result<(), ClientError> {
+        let auth = Auth {
+            code: AuthReasonCode::ReAuthentivate,
+            properties,
+        };
+        self.request_tx.send_async(Request::Auth(auth)).await?;
+        Ok(())
+    }
+
+    /// Attempts to send [`reauth`](Self::reauth) without waiting.
+    pub fn try_reauth(&self, properties: Option<AuthProperties>) -> Result<(), ClientError> {
+        let auth = Auth {
+            code: AuthReasonCode::ReAuthentivate,
+            properties,
+        };
+        self.request_tx.try_send(Request::Auth(auth))?;
         Ok(())
     }
 
@@ -444,6 +496,45 @@ impl AsyncClient {
     }
 }
 
+fn get_ack_req_with_reason(
+    publish: &Publish,
+    reason: PubAckReason,
+    properties: Option<PubAckProperties>,
+) -> Option<Request> {
+    let ack = match publish.qos {
+        QoS::AtMostOnce => return None,
+        QoS::AtLeastOnce => Request::PubAck(PubAck {
+            pkid: publish.pkid,
+            reason,
+            properties,
+        }),
+        QoS::ExactlyOnce => Request::PubRec(PubRec {
+            pkid: publish.pkid,
+            reason: pubrec_reason(reason),
+            properties: properties.map(|p| PubRecProperties {
+                reason_string: p.reason_string,
+                user_properties: p.user_properties,
+            }),
+        }),
+    };
+    Some(ack)
+}
+
+/// PUBACK and PUBREC share the same reason codes (MQTT 5 §3.4.2.1 / §3.5.2.1).
+fn pubrec_reason(r: PubAckReason) -> PubRecReason {
+    match r {
+        PubAckReason::Success => PubRecReason::Success,
+        PubAckReason::NoMatchingSubscribers => PubRecReason::NoMatchingSubscribers,
+        PubAckReason::UnspecifiedError => PubRecReason::UnspecifiedError,
+        PubAckReason::ImplementationSpecificError => PubRecReason::ImplementationSpecificError,
+        PubAckReason::NotAuthorized => PubRecReason::NotAuthorized,
+        PubAckReason::TopicNameInvalid => PubRecReason::TopicNameInvalid,
+        PubAckReason::PacketIdentifierInUse => PubRecReason::PacketIdentifierInUse,
+        PubAckReason::QuotaExceeded => PubRecReason::QuotaExceeded,
+        PubAckReason::PayloadFormatInvalid => PubRecReason::PayloadFormatInvalid,
+    }
+}
+
 fn get_ack_req(publish: &Publish) -> Option<Request> {
     let ack = match publish.qos {
         QoS::AtMostOnce => return None,
@@ -592,6 +683,44 @@ impl Client {
     pub fn try_ack(&self, publish: &Publish) -> Result<(), ClientError> {
         self.client.try_ack(publish)?;
         Ok(())
+    }
+
+    /// Blocking [`AsyncClient::ack_with_reason`].
+    pub fn ack_with_reason(
+        &self,
+        publish: &Publish,
+        reason: PubAckReason,
+        properties: Option<PubAckProperties>,
+    ) -> Result<(), ClientError> {
+        if let Some(ack) = get_ack_req_with_reason(publish, reason, properties) {
+            self.client.request_tx.send(ack)?;
+        }
+        Ok(())
+    }
+
+    /// Non-blocking [`AsyncClient::ack_with_reason`].
+    pub fn try_ack_with_reason(
+        &self,
+        publish: &Publish,
+        reason: PubAckReason,
+        properties: Option<PubAckProperties>,
+    ) -> Result<(), ClientError> {
+        self.client.try_ack_with_reason(publish, reason, properties)
+    }
+
+    /// Blocking [`AsyncClient::reauth`].
+    pub fn reauth(&self, properties: Option<AuthProperties>) -> Result<(), ClientError> {
+        let auth = Auth {
+            code: AuthReasonCode::ReAuthentivate,
+            properties,
+        };
+        self.client.request_tx.send(Request::Auth(auth))?;
+        Ok(())
+    }
+
+    /// Non-blocking [`AsyncClient::reauth`].
+    pub fn try_reauth(&self, properties: Option<AuthProperties>) -> Result<(), ClientError> {
+        self.client.try_reauth(properties)
     }
 
     /// Sends a MQTT Subscribe to the `EventLoop`

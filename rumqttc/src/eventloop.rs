@@ -170,19 +170,24 @@ impl EventLoop {
             return Ok(Event::Incoming(Packet::ConnAck(connack)));
         }
 
-        match self.select().await {
-            Ok(v) => Ok(v),
-            Err(e) => {
-                // MQTT requires that packets pending acknowledgement should be republished on session resume.
-                // Move pending messages from state to eventloop.
-                self.clean();
-                Err(e)
+        loop {
+            match self.select().await {
+                Ok(Some(event)) => return Ok(event),
+                // A request produced no event, e.g. a manual ack held back until earlier
+                // publishes are acknowledged ([MQTT-4.6.0-2]). Keep going.
+                Ok(None) => continue,
+                Err(e) => {
+                    // MQTT requires that packets pending acknowledgement should be republished on session resume.
+                    // Move pending messages from state to eventloop.
+                    self.clean();
+                    return Err(e);
+                }
             }
         }
     }
 
     /// Select on network and requests and generate keepalive pings when necessary
-    async fn select(&mut self) -> Result<Event, ConnectionError> {
+    async fn select(&mut self) -> Result<Option<Event>, ConnectionError> {
         let network = self.network.as_mut().unwrap();
         // let await_acks = self.state.await_acks;
         let inflight_full = self.state.inflight >= self.mqtt_options.inflight;
@@ -191,7 +196,7 @@ impl EventLoop {
 
         // Read buffered events from previous polls before calling a new poll
         if let Some(event) = self.state.events.pop_front() {
-            return Ok(event);
+            return Ok(Some(event));
         }
 
         let mut no_sleep = Box::pin(time::sleep(Duration::ZERO));
@@ -206,7 +211,7 @@ impl EventLoop {
                     Ok(inner) => inner?,
                     Err(_)=> return Err(ConnectionError::FlushTimeout),
                 };
-                Ok(self.state.events.pop_front().unwrap())
+                Ok(self.state.events.pop_front())
             },
              // Handles pending and new requests.
             // If available, prioritises pending requests from previous session.
@@ -245,11 +250,15 @@ impl EventLoop {
                     if let Some(outgoing) = self.state.handle_outgoing_packet(request)? {
                         network.write(outgoing).await?;
                     }
+                    // acks released together with a previously held one, in arrival order
+                    while let Some(outgoing) = self.state.extra_outgoing.pop_front() {
+                        network.write(outgoing).await?;
+                    }
                     match time::timeout(network_timeout, network.flush()).await {
                         Ok(inner) => inner?,
                         Err(_)=> return Err(ConnectionError::FlushTimeout),
                     };
-                    Ok(self.state.events.pop_front().unwrap())
+                    Ok(self.state.events.pop_front())
                 }
                 Err(_) => Err(ConnectionError::RequestsDone),
             },
@@ -267,7 +276,7 @@ impl EventLoop {
                     Ok(inner) => inner?,
                     Err(_)=> return Err(ConnectionError::FlushTimeout),
                 };
-                Ok(self.state.events.pop_front().unwrap())
+                Ok(self.state.events.pop_front())
             }
         }
     }
