@@ -11,12 +11,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `tls_post_quantum` example: TLS 1.3 client restricted to the hybrid post-quantum
   key exchange `X25519MLKEM768` (no classical fallback). Set `PQ_AUTH=1` to accept only
   ML-DSA server certificates (post-quantum authentication).
+- v5: MQTT 5 enhanced authentication (§4.12). Implement `v5::AuthManager` and set it with
+  `MqttOptions::set_auth_manager`; AUTH challenges before CONNACK and during a session
+  are answered through it. `AsyncClient::reauth` / `Client::reauth` (and `try_` variants)
+  start re-authentication.
+- v5: `ack_with_reason` / `try_ack_with_reason` send PUBACK (QoS 1) or PUBREC (QoS 2)
+  with a reason code and properties, so manual acks can reject a message.
+- v5: incoming AUTH packets are decoded and surfaced as `Event::Incoming(Packet::Auth)`.
+- cargo-fuzz targets in `rumqttc/fuzz` (v4 / v5 decode with round-trip, topic helpers,
+  rumqttd decoders) and a stable robustness test (`tests/decode_robustness.rs`).
+- Lean 4 model of the in-order ack queue (`rumqttc/lean/AckOrder.lean`).
 ### Changed
+- **Breaking:** `Request` (v5) gains `Auth`, `Outgoing` gains `Auth`, and the v5
+  `StateError` gains `AuthError`; exhaustive matches on these enums need a new arm.
+- `MqttState` (v4 and v5) has a `pub(crate)` queue of extra packets to write, used when
+  one manual ack releases several held acks.
 ### Deprecated
 ### Removed
-### Fixed 
+### Fixed
+- Retransmitted PUBLISH packets now carry DUP = 1 ([MQTT-3.3.1-1]); previously DUP was
+  never set when pending publishes were resent after a reconnect (v4 and v5).
+- With manual acks, PUBACK / PUBREC are sent in PUBLISH arrival order
+  ([MQTT-4.6.0-2], [MQTT-4.6.0-3]) regardless of the order the application acks in;
+  acks are held until every earlier one has been released (v4 and v5).
+- `EventLoop::poll` no longer panics when a request produces no event (a held ack).
+- v5: DISCONNECT and AUTH with remaining length 0 decode as Normal Disconnection /
+  Success instead of failing with `PayloadRequired`.
+- v5: AUTH with properties was encoded with a wrong length (string and binary length
+  prefixes not counted) and failed to decode; enhanced auth against real brokers needs it.
+- v5: DISCONNECT with a reason code and no properties wrote an uncounted 0x00 byte,
+  corrupting the next packet on the stream; it is now the 3-byte form (§3.14.2.2.1), and
+  the decoder accepts remaining length 1.
+- v5: the Subscription Identifier property byte was counted twice when decoding PUBLISH
+  and SUBSCRIBE, so the property/payload boundary was misread.
+- v5: every property decoder rejects a property that straddles the declared property
+  length (`MalformedPacket`) instead of reading into the payload.
+- `matches()` (v4 and v5) panicked on a topic whose first character is multi-byte UTF-8.
 ### Security
-
+- The decoding fixes above were found by the new fuzz targets; malformed input now
+  returns an error instead of panicking or desynchronising the stream.
 
 ---
 

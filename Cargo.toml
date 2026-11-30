@@ -6,6 +6,7 @@ members = [
   "benchmarks",
   "benchmarks/simplerouter",
 ]
+exclude = ["rumqttc/fuzz"]
 resolver = "2"
 
 [workspace.package]

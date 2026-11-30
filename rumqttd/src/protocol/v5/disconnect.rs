@@ -55,7 +55,12 @@ pub fn read(
     let disconnect = Disconnect {
         reason_code: reason(reason_code)?,
     };
-    let properties = properties::read(&mut bytes)?;
+    // Remaining length < 2: the property length is omitted and means 0 (§3.14.2.2.1).
+    let properties = if fixed_header.remaining_len < 2 {
+        None
+    } else {
+        properties::read(&mut bytes)?
+    };
 
     Ok((disconnect, properties))
 }
@@ -78,10 +83,9 @@ pub fn write(
 
     buffer.put_u8(code(disconnect.reason_code));
 
+    // Without properties the packet ends after the reason code (§3.14.2.2.1).
     if let Some(properties) = &properties {
         properties::write(properties, buffer)?;
-    } else {
-        write_remaining_length(buffer, 0)?;
     }
 
     Ok(1 + len_len + length)
@@ -156,6 +160,11 @@ mod properties {
                 }
                 _ => return Err(Error::InvalidPropertyType(prop)),
             }
+        }
+
+        // A property may not straddle the declared property length.
+        if cursor != properties_len {
+            return Err(Error::MalformedPacket);
         }
 
         let properties = DisconnectProperties {

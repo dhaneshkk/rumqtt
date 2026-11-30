@@ -109,6 +109,7 @@ use std::sync::Arc;
 
 use std::time::Duration;
 
+mod ack_order;
 mod client;
 mod eventloop;
 mod framed;
@@ -188,6 +189,8 @@ pub enum Outgoing {
     Disconnect,
     /// Await for an ack for more outgoing progress
     AwaitAck(u16),
+    /// MQTT 5 AUTH packet (enhanced authentication)
+    Auth,
 }
 
 /// Requests by the client to mqtt event loop. Request are

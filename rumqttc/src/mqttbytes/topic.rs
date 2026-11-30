@@ -57,7 +57,7 @@ pub fn valid_filter(filter: &str) -> bool {
 /// **NOTE**: make sure a topic is validated during a publish and filter is validated
 /// during a subscribe
 pub fn matches(topic: &str, filter: &str) -> bool {
-    if !topic.is_empty() && topic[..1].contains('$') {
+    if topic.starts_with('$') {
         return false;
     }
 
@@ -202,5 +202,17 @@ mod test {
         let filter1 = "a/+/+/+/e";
         let filter2 = "a/+/+/+/e";
         assert!(super::matches(filter1, filter2));
+    }
+}
+
+#[cfg(test)]
+mod multibyte_tests {
+    use super::matches;
+
+    #[test]
+    fn multibyte_first_char_does_not_panic() {
+        assert!(matches("é/x", "#"));
+        assert!(!matches("$SYS/x", "#"));
+        assert!(crate::v5::mqttbytes::matches("€/a", "+/a"));
     }
 }

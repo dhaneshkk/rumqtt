@@ -655,7 +655,7 @@ pub fn valid_filter(filter: &str) -> bool {
 /// **NOTE**: make sure a topic is validated during a publish and filter is validated
 /// during a subscribe
 pub fn matches(topic: &str, filter: &str) -> bool {
-    if !topic.is_empty() && topic[..1].contains('$') {
+    if topic.starts_with('$') {
         return false;
     }
 
@@ -744,4 +744,19 @@ pub enum Error {
 pub trait Protocol {
     fn read_mut(&mut self, stream: &mut BytesMut, max_size: usize) -> Result<Packet, Error>;
     fn write(&self, packet: Packet, write: &mut BytesMut) -> Result<usize, Error>;
+}
+
+#[cfg(test)]
+mod matches_tests {
+    use super::matches;
+
+    #[test]
+    fn multibyte_first_char_does_not_panic() {
+        // Regression: `topic[..1]` panicked when the first char was multi-byte UTF-8,
+        // letting any client crash the router with a PUBLISH to such a topic.
+        assert!(matches("é/x", "#"));
+        assert!(matches("€", "+"));
+        assert!(!matches("$SYS/x", "#"));
+        assert!(matches("𝄞/a", "𝄞/+"));
+    }
 }

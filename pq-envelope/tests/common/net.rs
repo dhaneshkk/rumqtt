@@ -63,6 +63,24 @@ pub fn free_port() -> u16 {
         .port()
 }
 
+/// Wait until every port accepts TCP connections (the broker starts on another thread).
+/// Replaces fixed sleeps, which were flaky on a loaded machine.
+pub async fn wait_listening(ports: &[u16]) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    for &port in ports {
+        while tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "broker never listened on port {port}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+}
+
 /// Start rumqttd with one TLS listener per (port, key_exchange) pair.
 /// `proto` is `"v4"` (MQTT 3.1.1) or `"v5"` (MQTT 5).
 pub fn start_broker(pki: &Pki, proto: &str, listeners: &[(u16, &str)]) {

@@ -9,6 +9,8 @@ on:
       - '*/Cargo.*'
       - '.github/workflows/*'
       - 'pq-envelope/interop/**'
+      - '**.lean'
+      - 'rumqttc/fuzz/**'
   push:
     branches:
       - main
@@ -143,6 +145,60 @@ jobs:
           # (UnsupportedCertVersion); 8886 uses a v3 Let's Encrypt chain.
           echo "--- rumqttc example restricted to X25519MLKEM768 against :8886"
           timeout 60 cargo run -q -p rumqttc --example tls_post_quantum -- test.mosquitto.org 8886 isrgrootx1.pem
+
+  fuzz:
+    name: Fuzz decoders (cargo-fuzz, nightly)
+    runs-on: ubuntu-latest
+    env:
+      # libFuzzer instruments the code; -D warnings from the workflow env would also
+      # apply to the fuzz harness dependencies.
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@nightly
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Run each target
+        working-directory: rumqttc/fuzz
+        run: |
+          for target in v4_decode v5_decode topic broker_decode; do
+            echo "::group::$target"
+            cargo fuzz run "$target" -- -max_total_time=60 -rss_limit_mb=2048
+            echo "::endgroup::"
+          done
+
+      - name: Upload crashes
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: rumqttc/fuzz/artifacts
+
+  lean:
+    name: Lean 4 proofs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Lean 4 (elan)
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain leanprover/lean4:v4.24.0
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Check proofs (no sorry)
+        run: |
+          lean --version
+          for f in rumqttc/lean/AckOrder.lean pq-envelope/lean/HybridCombiner.lean; do
+            echo "::group::$f"
+            out=$(lean "$f" 2>&1) || { echo "$out"; exit 1; }
+            echo "$out"
+            if echo "$out" | grep -q "sorry"; then echo "::error file=$f::uses sorry"; exit 1; fi
+            echo "::endgroup::"
+          done
 
   finish-coverage:
     needs: [test]

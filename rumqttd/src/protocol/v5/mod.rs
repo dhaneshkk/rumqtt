@@ -426,7 +426,9 @@ impl Protocol for V5 {
                 let (pubcomp, properties) = pubcomp::read(fixed_header, packet)?;
                 Packet::PubComp(pubcomp, properties)
             }
-            _ => unreachable!(),
+            // Server-to-client packets (CONNACK, UNSUBACK, AUTH, ...) from a client are a
+            // protocol error, not unreachable: any peer can send them.
+            _ => return Err(Error::InvalidPacketType(fixed_header.byte1 >> 4)),
         };
 
         Ok(packet)
@@ -472,5 +474,91 @@ impl Protocol for V5 {
             _ => unreachable!(),
         };
         Ok(size)
+    }
+}
+
+#[cfg(test)]
+mod subscription_identifier_tests {
+    use super::V5;
+    use crate::protocol::{Packet, Protocol};
+    use bytes::BytesMut;
+
+    #[test]
+    fn subscribe_with_id_and_user_property_decodes_both() {
+        // Regression: the property byte of Subscription Identifier was counted twice, so
+        // the property after it was skipped (or the decoder overran into the payload).
+        let bytes = [
+            0x82, 0x12, // SUBSCRIBE, remaining length 18
+            0x00, 0x01, // pkid
+            0x09, // property length
+            0x0B, 0x05, // subscription identifier = 5
+            0x26, 0x00, 0x01, b'k', 0x00, 0x01, b'v', // user property k=v
+            0x00, 0x03, b'a', b'/', b'b', 0x01, // filter a/b, QoS 1
+        ];
+        let mut stream = BytesMut::from(&bytes[..]);
+        match V5.read_mut(&mut stream, 1024).unwrap() {
+            Packet::Subscribe(sub, Some(props)) => {
+                assert_eq!(props.id, Some(5));
+                assert_eq!(props.user_properties, vec![("k".into(), "v".into())]);
+                assert_eq!(sub.filters.len(), 1);
+                assert_eq!(sub.filters[0].path, "a/b");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn property_straddling_declared_length_is_rejected() {
+        let bytes = [
+            0x82, 0x0A, 0x00, 0x01, // SUBSCRIBE, pkid 1
+            0x01, // property length 1, but the property below needs 2 bytes
+            0x0B, 0x05, 0x00, 0x01, b'a', 0x01, 0x00,
+        ];
+        let mut stream = BytesMut::from(&bytes[..]);
+        assert!(V5.read_mut(&mut stream, 1024).is_err());
+    }
+}
+
+#[cfg(test)]
+mod unexpected_packet_tests {
+    use super::V5;
+    use crate::protocol::{v4::V4, Protocol};
+    use bytes::BytesMut;
+
+    #[test]
+    fn client_sent_server_packets_are_errors_not_panics() {
+        // Found by the broker_decode fuzz target: a 3-byte CONNACK hit `unreachable!()`.
+        let connack: &[u8] = &[0x20, 0x01, 0x5a];
+        let auth: &[u8] = &[0xF0, 0x01, 0x00];
+        let unsuback: &[u8] = &[0xB0, 0x03, 0x00, 0x01, 0x00];
+        for bytes in [connack, auth, unsuback] {
+            assert!(V5.read_mut(&mut BytesMut::from(bytes), 1024).is_err());
+        }
+        for bytes in [connack, auth] {
+            assert!(V4.read_mut(&mut BytesMut::from(bytes), 1024).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod disconnect_reason_only_tests {
+    use super::V5;
+    use crate::protocol::{Disconnect, DisconnectReasonCode, Packet, Protocol};
+    use bytes::BytesMut;
+
+    #[test]
+    fn reason_only_disconnect_roundtrips() {
+        // Found by the broker_decode fuzz target: the encoder wrote an uncounted 0x00.
+        let packet = Packet::Disconnect(
+            Disconnect {
+                reason_code: DisconnectReasonCode::DisconnectWithWillMessage,
+            },
+            None,
+        );
+        let mut buf = BytesMut::new();
+        V5.write(packet.clone(), &mut buf).unwrap();
+        assert_eq!(&buf[..], &[0xE0, 0x01, 0x04]);
+        assert_eq!(V5.read_mut(&mut buf, 1024).unwrap(), packet);
+        assert!(buf.is_empty());
     }
 }

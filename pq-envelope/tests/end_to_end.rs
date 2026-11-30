@@ -47,7 +47,7 @@ async fn post_quantum_tls_and_envelope_end_to_end() {
             (migrate_port, "prefer-post-quantum"),
         ],
     );
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    common::net::wait_listening(&[pq_port, migrate_port]).await;
 
     // --- Layer 1 checks ---
     let (_l, mut legacy) = client(&pki, 2, pq_port, false);

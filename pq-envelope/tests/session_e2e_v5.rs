@@ -80,7 +80,7 @@ async fn mqtt5_session_mode_group_retained_reboot() {
     let pki = make_pki("sess", 4);
     let port = free_port();
     start_broker(&pki, "v5", &[(port, "post-quantum-only")]);
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    common::net::wait_listening(&[port]).await;
 
     let cfg = SessionConfig {
         compression: Compression::Zstd { level: 3 },

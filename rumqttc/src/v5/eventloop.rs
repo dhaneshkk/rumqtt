@@ -102,9 +102,11 @@ impl EventLoop {
         let inflight_limit = options.outgoing_inflight_upper_limit.unwrap_or(u16::MAX);
         let manual_acks = options.manual_acks;
 
+        let mut state = MqttState::new(inflight_limit, manual_acks);
+        state.auth_manager = options.auth_manager();
         EventLoop {
             options,
-            state: MqttState::new(inflight_limit, manual_acks),
+            state,
             requests_tx,
             requests_rx,
             pending,
@@ -163,19 +165,24 @@ impl EventLoop {
                 .handle_incoming_packet(Incoming::ConnAck(connack))?;
         }
 
-        match self.select().await {
-            Ok(v) => Ok(v),
-            Err(e) => {
-                // MQTT requires that packets pending acknowledgement should be republished on session resume.
-                // Move pending messages from state to eventloop.
-                self.clean();
-                Err(e)
+        loop {
+            match self.select().await {
+                Ok(Some(event)) => return Ok(event),
+                // A request produced no event, e.g. a manual ack held back until earlier
+                // publishes are acknowledged ([MQTT-4.6.0-2]). Keep going.
+                Ok(None) => continue,
+                Err(e) => {
+                    // MQTT requires that packets pending acknowledgement should be republished on session resume.
+                    // Move pending messages from state to eventloop.
+                    self.clean();
+                    return Err(e);
+                }
             }
         }
     }
 
     /// Select on network and requests and generate keepalive pings when necessary
-    async fn select(&mut self) -> Result<Event, ConnectionError> {
+    async fn select(&mut self) -> Result<Option<Event>, ConnectionError> {
         let network = self.network.as_mut().unwrap();
         // let await_acks = self.state.await_acks;
 
@@ -184,7 +191,7 @@ impl EventLoop {
 
         // Read buffered events from previous polls before calling a new poll
         if let Some(event) = self.state.events.pop_front() {
-            return Ok(event);
+            return Ok(Some(event));
         }
 
         // this loop is necessary since self.incoming.pop_front() might return None. In that case,
@@ -227,8 +234,12 @@ impl EventLoop {
                     if let Some(outgoing) = self.state.handle_outgoing_packet(request)? {
                         network.write(outgoing).await?;
                     }
+                    // acks released together with a previously held one, in arrival order
+                    while let Some(outgoing) = self.state.extra_outgoing.pop_front() {
+                        network.write(outgoing).await?;
+                    }
                     network.flush().await?;
-                    Ok(self.state.events.pop_front().unwrap())
+                    Ok(self.state.events.pop_front())
                 }
                 Err(_) => Err(ConnectionError::RequestsDone),
             },
@@ -237,7 +248,7 @@ impl EventLoop {
                 o?;
                 // flush all the acks and return first incoming packet
                 network.flush().await?;
-                Ok(self.state.events.pop_front().unwrap())
+                Ok(self.state.events.pop_front())
             },
             // We generate pings irrespective of network activity. This keeps the ping logic
             // simple. We can change this behavior in future if necessary (to prevent extra pings)
@@ -249,7 +260,7 @@ impl EventLoop {
                     network.write(outgoing).await?;
                 }
                 network.flush().await?;
-                Ok(self.state.events.pop_front().unwrap())
+                Ok(self.state.events.pop_front())
             }
         }
     }
@@ -413,8 +424,34 @@ async fn mqtt_connect(
     network.write(packet).await?;
     network.flush().await?;
 
+    // Enhanced authentication (MQTT 5 §4.12): the server may send AUTH (Continue) before CONNACK.
+    let mut response = network.read().await?;
+    while let Incoming::Auth(auth) = &response {
+        if auth.code != AuthReasonCode::Continue {
+            return Err(ConnectionError::NotConnAck(Box::new(response)));
+        }
+        let manager = options.auth_manager().ok_or_else(|| {
+            ConnectionError::MqttState(StateError::AuthError(
+                "server sent AUTH but no AuthManager is set".into(),
+            ))
+        })?;
+        let reply = manager
+            .lock()
+            .map_err(|_| StateError::AuthError("AuthManager mutex poisoned".into()))?
+            .auth_continue(auth.properties.clone())
+            .map_err(StateError::AuthError)?;
+        network
+            .write(Packet::Auth(Auth {
+                code: AuthReasonCode::Continue,
+                properties: reply,
+            }))
+            .await?;
+        network.flush().await?;
+        response = network.read().await?;
+    }
+
     // validate connack
-    match network.read().await? {
+    match response {
         Incoming::ConnAck(connack) if connack.code == ConnectReturnCode::Success => {
             if let Some(props) = &connack.properties {
                 if let Some(keep_alive) = props.server_keep_alive {

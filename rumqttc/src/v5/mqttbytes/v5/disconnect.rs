@@ -212,6 +212,11 @@ impl DisconnectProperties {
             }
         }
 
+        // A property may not straddle the declared property length.
+        if cursor != properties_len {
+            return Err(Error::MalformedPacket);
+        }
+
         let properties = Self {
             session_expiry_interval,
             reason_string,
@@ -312,9 +317,15 @@ impl Disconnect {
 
         let reason_code = read_u8(&mut bytes)?;
 
+        // Remaining length < 2: the property length is omitted and means 0 (§3.14.2.2.1).
+        let properties = if fixed_header.remaining_len < 2 {
+            None
+        } else {
+            DisconnectProperties::extract(&mut bytes)?
+        };
         let disconnect = Self {
             reason_code: reason_code.try_into()?,
-            properties: DisconnectProperties::extract(&mut bytes)?,
+            properties,
         };
 
         Ok(disconnect)
@@ -334,10 +345,10 @@ impl Disconnect {
 
         buffer.put_u8(self.reason_code as u8);
 
+        // Without properties the packet ends after the reason code: remaining length 1 and
+        // an implied property length of 0 (§3.14.2.2.1).
         if let Some(properties) = &self.properties {
             properties.write(buffer)?;
-        } else {
-            write_remaining_length(buffer, 0)?;
         }
 
         Ok(1 + len_len + length)

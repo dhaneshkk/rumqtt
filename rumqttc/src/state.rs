@@ -1,3 +1,4 @@
+use crate::ack_order::AckOrder;
 use crate::{Event, Incoming, Outgoing, Request};
 
 use crate::mqttbytes::v4::*;
@@ -72,6 +73,12 @@ pub struct MqttState {
     pub events: VecDeque<Event>,
     /// Indicates if acknowledgements should be send immediately
     pub manual_acks: bool,
+    /// Manual PUBACKs released in arrival order ([MQTT-4.6.0-2])
+    puback_order: AckOrder<PubAck>,
+    /// Manual PUBRECs released in arrival order ([MQTT-4.6.0-3])
+    pubrec_order: AckOrder<PubRec>,
+    /// Extra packets to write after the one returned by `handle_outgoing_packet`
+    pub(crate) extra_outgoing: VecDeque<Packet>,
 }
 
 impl MqttState {
@@ -96,6 +103,9 @@ impl MqttState {
             // TODO: Optimize these sizes later
             events: VecDeque::with_capacity(100),
             manual_acks,
+            puback_order: AckOrder::default(),
+            pubrec_order: AckOrder::default(),
+            extra_outgoing: VecDeque::new(),
         }
     }
 
@@ -107,7 +117,9 @@ impl MqttState {
             .split_at_mut(self.last_puback as usize + 1);
 
         for publish in second_half.iter_mut().chain(first_half) {
-            if let Some(publish) = publish.take() {
+            if let Some(mut publish) = publish.take() {
+                // Already sent once: the retransmission must carry DUP = 1 ([MQTT-3.3.1-1]).
+                publish.dup = true;
                 let request = Request::Publish(publish);
                 pending.push(request);
             }
@@ -122,6 +134,10 @@ impl MqttState {
 
         // remove packet ids of incoming qos2 publishes
         self.incoming_pub.clear();
+        // the server retransmits unacknowledged publishes; their acks start over
+        self.puback_order.clear();
+        self.pubrec_order.clear();
+        self.extra_outgoing.clear();
 
         self.await_pingresp = false;
         self.collision_ping_count = 0;
@@ -204,6 +220,7 @@ impl MqttState {
                     let puback = PubAck::new(publish.pkid);
                     return self.outgoing_puback(puback);
                 }
+                self.puback_order.expect(publish.pkid);
                 Ok(None)
             }
             QoS::ExactlyOnce => {
@@ -214,6 +231,7 @@ impl MqttState {
                     let pubrec = PubRec::new(pkid);
                     return self.outgoing_pubrec(pubrec);
                 }
+                self.pubrec_order.expect(pkid);
                 Ok(None)
             }
         }
@@ -358,17 +376,41 @@ impl MqttState {
     }
 
     fn outgoing_puback(&mut self, puback: PubAck) -> Result<Option<Packet>, StateError> {
-        let event = Event::Outgoing(Outgoing::PubAck(puback.pkid));
-        self.events.push_back(event);
-
-        Ok(Some(Packet::PubAck(puback)))
+        let released = if self.manual_acks {
+            self.puback_order.release(puback.pkid, puback)
+        } else {
+            vec![puback]
+        };
+        let mut packets = Vec::with_capacity(released.len());
+        for puback in released {
+            self.events
+                .push_back(Event::Outgoing(Outgoing::PubAck(puback.pkid)));
+            packets.push(Packet::PubAck(puback));
+        }
+        Ok(self.first_and_queue(packets))
     }
 
     fn outgoing_pubrec(&mut self, pubrec: PubRec) -> Result<Option<Packet>, StateError> {
-        let event = Event::Outgoing(Outgoing::PubRec(pubrec.pkid));
-        self.events.push_back(event);
+        let released = if self.manual_acks {
+            self.pubrec_order.release(pubrec.pkid, pubrec)
+        } else {
+            vec![pubrec]
+        };
+        let mut packets = Vec::with_capacity(released.len());
+        for pubrec in released {
+            self.events
+                .push_back(Event::Outgoing(Outgoing::PubRec(pubrec.pkid)));
+            packets.push(Packet::PubRec(pubrec));
+        }
+        Ok(self.first_and_queue(packets))
+    }
 
-        Ok(Some(Packet::PubRec(pubrec)))
+    /// Return the first packet to write now; queue the rest in `extra_outgoing`.
+    fn first_and_queue(&mut self, packets: Vec<Packet>) -> Option<Packet> {
+        let mut packets = packets.into_iter();
+        let first = packets.next();
+        self.extra_outgoing.extend(packets);
+        first
     }
 
     /// check when the last control packet/pingreq packet is received and return
@@ -879,5 +921,70 @@ mod test {
                 unreachable!()
             }
         }
+    }
+
+    #[test]
+    fn clean_marks_pending_publishes_as_duplicates() {
+        let mut mqtt = build_mqttstate();
+        let publish = build_outgoing_publish(QoS::AtLeastOnce);
+        mqtt.outgoing_publish(publish).unwrap();
+
+        let pending = mqtt.clean();
+        match &pending[0] {
+            Request::Publish(p) => assert!(p.dup, "retransmission must set DUP"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    fn drain_acks(mqtt: &mut MqttState, first: Option<Packet>) -> Vec<u16> {
+        let mut out: Vec<Packet> = first.into_iter().collect();
+        out.extend(mqtt.extra_outgoing.drain(..));
+        out.into_iter()
+            .map(|p| match p {
+                Packet::PubAck(a) => a.pkid,
+                Packet::PubRec(r) => r.pkid,
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn manual_pubacks_are_sent_in_arrival_order() {
+        let mut mqtt = build_mqttstate();
+        mqtt.manual_acks = true;
+        for pkid in 1..=3 {
+            mqtt.handle_incoming_publish(&build_incoming_publish(QoS::AtLeastOnce, pkid))
+                .unwrap();
+        }
+        let p = mqtt
+            .handle_outgoing_packet(Request::PubAck(PubAck::new(3)))
+            .unwrap();
+        assert!(drain_acks(&mut mqtt, p).is_empty());
+        let p = mqtt
+            .handle_outgoing_packet(Request::PubAck(PubAck::new(1)))
+            .unwrap();
+        assert_eq!(drain_acks(&mut mqtt, p), vec![1]);
+        let p = mqtt
+            .handle_outgoing_packet(Request::PubAck(PubAck::new(2)))
+            .unwrap();
+        assert_eq!(drain_acks(&mut mqtt, p), vec![2, 3]);
+    }
+
+    #[test]
+    fn manual_pubrecs_are_sent_in_arrival_order() {
+        let mut mqtt = build_mqttstate();
+        mqtt.manual_acks = true;
+        for pkid in [5, 6] {
+            mqtt.handle_incoming_publish(&build_incoming_publish(QoS::ExactlyOnce, pkid))
+                .unwrap();
+        }
+        let p = mqtt
+            .handle_outgoing_packet(Request::PubRec(PubRec::new(6)))
+            .unwrap();
+        assert!(drain_acks(&mut mqtt, p).is_empty());
+        let p = mqtt
+            .handle_outgoing_packet(Request::PubRec(PubRec::new(5)))
+            .unwrap();
+        assert_eq!(drain_acks(&mut mqtt, p), vec![5, 6]);
     }
 }
