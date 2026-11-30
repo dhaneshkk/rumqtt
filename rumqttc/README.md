@@ -105,3 +105,12 @@ during the session, is passed to `auth_continue`, and its answer is sent back.
 the rumqttd decoders (`cargo +nightly fuzz run v5_decode`). On stable,
 `cargo test -p rumqttc --test decode_robustness` runs the same properties on generated
 inputs.
+
+### Broker interop
+
+`tests/broker_interop.rs` runs against a real broker when `INTEROP_BROKER` is set, e.g.
+`docker run -d -p 1883:1883 hivemq/hivemq-ce` then
+`INTEROP_BROKER=hivemq cargo test -p rumqttc --test broker_interop -- --test-threads=1`.
+Set `INTEROP_SCRAM_PORT`, `INTEROP_SCRAM_USER` and `INTEROP_SCRAM_PASSWORD` to include the
+SCRAM-SHA-256 enhanced-auth tests (`.github/workflows/interop.yml` shows the EMQX setup),
+and `INTEROP_TRACE=1` to print every event.

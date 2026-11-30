@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - cargo-fuzz targets in `rumqttc/fuzz` (v4 / v5 decode with round-trip, topic helpers,
   rumqttd decoders) and a stable robustness test (`tests/decode_robustness.rs`).
 - Lean 4 model of the in-order ack queue (`rumqttc/lean/AckOrder.lean`).
+- Interop tests against EMQX 5.8, HiveMQ CE and Mosquitto 2 (`tests/broker_interop.rs`,
+  `Broker interop` workflow): QoS 0/1/2 on v4 and v5, user properties, Subscription
+  Identifiers, DISCONNECT on session takeover, out-of-order manual acks with a rejection,
+  and SCRAM-SHA-256 enhanced authentication on EMQX.
 ### Changed
 - **Breaking:** `Request` (v5) gains `Auth`, `Outgoing` gains `Auth`, and the v5
   `StateError` gains `AuthError`; exhaustive matches on these enums need a new arm.
