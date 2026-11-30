@@ -163,6 +163,9 @@ mod v5 {
                 Ok(r) => r?,
                 Err(_) => panic!("timed out waiting for event"),
             };
+            if std::env::var_os("INTEROP_TRACE").is_some() {
+                eprintln!("  event: {e:?}");
+            }
             if let Some(t) = f(&e) {
                 return Ok(t);
             }
