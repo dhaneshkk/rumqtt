@@ -335,31 +335,47 @@ mod v5 {
                 .unwrap();
         }
 
+        // Ack whatever is in flight, newest first, whenever delivery goes quiet. A broker
+        // may keep several QoS 1 messages in flight (EMQX, Mosquitto) or only one
+        // (HiveMQ CE waits for each PUBACK); MQTT allows both, so the test adapts.
+        let mut arrival = Vec::new();
         let mut held = Vec::new();
-        until(&mut ev, |e| {
-            if let Event::Incoming(Packet::Publish(p)) = e {
-                held.push(p.clone());
-            }
-            (held.len() == 4).then_some(())
-        })
-        .await
-        .unwrap();
-        sub.ack_with_reason(&held[3], PubAckReason::ImplementationSpecificError, None)
-            .await
-            .unwrap();
-        sub.ack(&held[2]).await.unwrap();
-        sub.ack(&held[1]).await.unwrap();
-        sub.ack(&held[0]).await.unwrap();
         let mut sent = Vec::new();
-        until(&mut ev, |e| {
-            if let Event::Outgoing(rumqttc::Outgoing::PubAck(pkid)) = e {
-                sent.push(*pkid);
+        let mut max_window = 0;
+        let deadline = Instant::now() + WAIT;
+        while sent.len() < 4 {
+            assert!(
+                Instant::now() < deadline,
+                "[{b}] timed out: arrival {arrival:?}, sent {sent:?}"
+            );
+            match timeout(Duration::from_millis(700), ev.poll()).await {
+                Ok(r) => match r.unwrap() {
+                    Event::Incoming(Packet::Publish(p)) => {
+                        arrival.push(p.pkid);
+                        held.push(p);
+                        max_window = max_window.max(held.len());
+                    }
+                    Event::Outgoing(rumqttc::Outgoing::PubAck(pkid)) => sent.push(pkid),
+                    _ => {}
+                },
+                Err(_) => {
+                    for p in held.drain(..).rev() {
+                        if p.payload[..] == [3] {
+                            sub.ack_with_reason(
+                                &p,
+                                PubAckReason::ImplementationSpecificError,
+                                None,
+                            )
+                            .await
+                            .unwrap();
+                        } else {
+                            sub.ack(&p).await.unwrap();
+                        }
+                    }
+                }
             }
-            (sent.len() == 4).then_some(())
-        })
-        .await
-        .unwrap();
-        let arrival: Vec<u16> = held.iter().map(|p| p.pkid).collect();
+        }
+        eprintln!("[{b}] QoS 1 messages in flight at once: up to {max_window}");
         assert_eq!(sent, arrival, "[{b}] PUBACKs leave in arrival order");
 
         // Let the acks reach the broker, then resume the session: nothing to redeliver.
