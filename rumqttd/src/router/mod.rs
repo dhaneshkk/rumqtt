@@ -356,3 +356,9 @@ pub enum Print {
     Subscription(Filter),
     Waiters(Filter),
 }
+
+/// MQTT 5 Session Expiry Interval → how long a kept session survives. 0xFFFFFFFF means the
+/// session does not expire (§3.1.2.11.2).
+pub(crate) fn session_expiry(seconds: u32) -> Option<std::time::Duration> {
+    (seconds != u32::MAX).then(|| std::time::Duration::from_secs(seconds as u64))
+}

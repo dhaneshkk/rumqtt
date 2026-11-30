@@ -289,7 +289,11 @@ impl Router {
                     "Duplicate client_id, dropping previous connection with connection_id: {}",
                     connection_id
                 );
-                self.handle_disconnection(*connection_id, None);
+                // MQTT 5 §3.1.4: tell the existing client why it is being dropped.
+                self.handle_disconnection(
+                    *connection_id,
+                    Some(DisconnectReasonCode::SessionTakenOver),
+                );
             }
         }
 
@@ -300,7 +304,11 @@ impl Router {
             return;
         }
 
-        // Retrieve previous connection state from graveyard
+        // End sessions whose Session Expiry Interval has passed (keeps the graveyard bounded
+        // without a timer thread), then retrieve this client's previous state.
+        for ended in self.graveyard.sweep(std::time::Instant::now()) {
+            debug!(client_id = ended, "Session expired");
+        }
         let saved = self.graveyard.retrieve(&client_id);
         let clean_session = connection.clean;
         let previous_session = saved.as_ref().is_some_and(|s| s.session_state.is_some());
@@ -429,7 +437,9 @@ impl Router {
 
         info!("Disconnecting connection");
 
-        if let Some(reason_code) = reason {
+        // MQTT 3.1.1 servers never send DISCONNECT; only MQTT 5 clients get a reason code.
+        let mqtt5 = self.connections.get(id).is_some_and(|c| c.mqtt5);
+        if let Some(reason_code) = reason.filter(|_| mqtt5) {
             let outgoing = match self.obufs.get_mut(id) {
                 Some(v) => v,
                 None => {
@@ -515,11 +525,15 @@ impl Router {
                 }
             }
 
+            let expires_at = connection
+                .session_expiry
+                .map(|d| std::time::Instant::now() + d);
             self.graveyard.save_state(
                 tracker,
                 connection.subscriptions,
                 connection.events,
                 outgoing.unacked_pubrels,
+                expires_at,
             );
         } else {
             tracker.pause(PauseReason::Busy);
@@ -866,9 +880,21 @@ impl Router {
 
                     force_ack = true;
                 }
-                Packet::Disconnect(_, _) => {
+                Packet::Disconnect(_, props) => {
                     let span = tracing::info_span!("disconnect");
                     let _guard = span.enter();
+                    // MQTT 5 §3.14.2.2.2: DISCONNECT may change the Session Expiry Interval,
+                    // but not from 0 to non-zero (protocol error: keep the old value).
+                    let new_expiry = props.as_ref().and_then(|p| p.session_expiry_interval);
+                    if let (Some(seconds), Some(conn)) = (new_expiry, self.connections.get_mut(id))
+                    {
+                        if conn.mqtt5 && (conn.persist_session || seconds == 0) {
+                            conn.persist_session = seconds > 0;
+                            conn.session_expiry = super::session_expiry(seconds);
+                        } else {
+                            warn!(seconds, "Ignoring Session Expiry Interval change from 0");
+                        }
+                    }
                     disconnect = true;
                     // delete the last will message
                     self.last_wills.remove(&client_id);

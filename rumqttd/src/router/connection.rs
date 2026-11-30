@@ -21,6 +21,11 @@ pub struct Connection {
     pub clean: bool,
     /// Keep the session after disconnect: `!clean` on 3.1.1, Session Expiry > 0 on MQTT 5
     pub(crate) persist_session: bool,
+    /// MQTT 5 connection: the broker may send DISCONNECT with a reason code
+    pub(crate) mqtt5: bool,
+    /// How long a kept session survives after disconnect; `None` = no limit
+    /// (3.1.1 persistent sessions and MQTT 5 expiry 0xFFFFFFFF)
+    pub(crate) session_expiry: Option<std::time::Duration>,
     /// Subscriptions
     pub subscriptions: HashSet<Filter>,
     /// Last will of this connection
@@ -62,6 +67,8 @@ impl Connection {
             dynamic_filters,
             clean,
             persist_session: !clean,
+            mqtt5: false,
+            session_expiry: None,
             subscriptions: HashSet::default(),
             last_will: None,
             last_will_properties: None,

@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- MQTT 5 Session Expiry: a kept session now ends once its Session Expiry Interval has
+  passed (0xFFFFFFFF = never). Expired sessions are discarded on the next connect or
+  disconnect, so no timer thread is needed. A client may change the interval in DISCONNECT
+  (not from 0, §3.14.2.2.2). New `LinkBuilder::session_expiry_interval()`.
+- Session takeover sends DISCONNECT 0x8E (Session taken over) to the existing MQTT 5
+  client before closing it (§3.1.4).
 - `Protocol::is_mqtt5()` (default `false`) and `LinkBuilder::persist_session()`, so links
   can keep a session alive independently of Clean Start.
 - Post-quantum authentication for rustls listeners: new `signatures` option in the `tls`
@@ -26,6 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Debug log of the negotiated key-exchange group after each TLS handshake.
 
 ### Changed
+- MQTT 3.1.1 clients no longer receive a DISCONNECT packet when the broker drops them (on a
+  protocol error, say): 3.1.1 servers must not send DISCONNECT, so only MQTT 5 clients get
+  one, with a reason code.
 - Require `rustls >= 0.23.46` with `use-rustls` (ML-DSA signing keys and verification).
 - `TlsConfig::Rustls` gains a `signatures: SignaturePolicy` field (serde default `Default`).
 - `Transport::Tls` (bridge) gains `key_exchange` and `signatures` fields (serde defaults);
@@ -43,7 +52,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Interval (> 0) instead of Clean Start (§3.1.2.4, §3.1.2.11.2). Previously a client
   connecting with Clean Start = 1 and an expiry lost its session at disconnect, and one
   connecting with Clean Start = 0 and no expiry kept it forever. MQTT 3.1.1 is unchanged.
-  The expiry interval itself is not timed yet: a kept session lives until reused.
 - `matches()` panicked when a published topic started with a multi-byte UTF-8 character;
   any client could crash the router with such a PUBLISH while a subscription existed.
 - v5 decoder: server-only packets (CONNACK, UNSUBACK, AUTH) sent by a client hit
