@@ -46,7 +46,10 @@ jobs:
       - name: Start EMQX
         if: matrix.broker == 'emqx'
         run: |
-          docker run -d --name broker -p 1883:1883 -p 1884:1884 -p 18083:18083 emqx/emqx:5.8.6
+          # The default listener stays anonymous; the global chain (SCRAM) then only applies
+          # to the extra listener created below.
+          docker run -d --name broker -p 1883:1883 -p 1884:1884 -p 18083:18083 \
+            -e EMQX_LISTENERS__TCP__DEFAULT__ENABLE_AUTHN=false emqx/emqx:5.8.6
           for i in $(seq 1 60); do
             curl -sf http://127.0.0.1:18083/status >/dev/null && break; sleep 2
           done
@@ -57,12 +60,11 @@ jobs:
           TOKEN=$(curl -sf -X POST http://127.0.0.1:18083/api/v5/login \
             -H 'content-type: application/json' \
             -d '{"username":"admin","password":"public"}' | jq -r .token)
-          # A second listener that requires MQTT 5 enhanced auth with SCRAM-SHA-256;
-          # the default listener on 1883 stays anonymous.
+          # A second listener that requires MQTT 5 enhanced auth with SCRAM-SHA-256.
           for step in \
             'POST|/listeners|{"type":"tcp","name":"scram","bind":"0.0.0.0:1884"}' \
-            'POST|/listeners/tcp:scram/authentication|{"mechanism":"scram","backend":"built_in_database","algorithm":"sha256","iteration_count":4096}' \
-            'POST|/listeners/tcp:scram/authentication/scram:built_in_database/users|{"user_id":"rumqtt","password":"interop-secret"}'
+            'POST|/authentication|{"mechanism":"scram","backend":"built_in_database","algorithm":"sha256","iteration_count":4096}' \
+            'POST|/authentication/scram:built_in_database/users|{"user_id":"rumqtt","password":"interop-secret"}'
           do
             IFS='|' read -r m p body <<< "$step"
             code=$(api "$m" "$p" "$body"); echo "$m $p -> $code $(cat /tmp/resp)"
@@ -86,9 +88,21 @@ jobs:
           docker run -d --name broker -p 1883:1883 \
             -v /tmp/mosquitto.conf:/mosquitto/config/mosquitto.conf eclipse-mosquitto:2
 
-      - name: Wait for MQTT port
+      - name: Wait for the broker to answer MQTT
+        # A TCP check is not enough: Docker's port proxy accepts before the broker does.
         run: |
-          for i in $(seq 1 90); do nc -z 127.0.0.1 1883 && exit 0; sleep 1; done
+          for i in $(seq 1 90); do
+            python3 - <<'PY' && exit 0
+          import socket, sys
+          try:
+              s = socket.create_connection(("127.0.0.1", 1883), timeout=2)
+              s.sendall(bytes([0x10, 12, 0, 4]) + b"MQTT" + bytes([4, 2, 0, 60, 0, 0]))
+              sys.exit(0 if s.recv(1)[:1] == b"\x20" else 1)
+          except OSError:
+              sys.exit(1)
+          PY
+            sleep 1
+          done
           docker logs broker; exit 1
 
       - name: Interop tests
