@@ -31,7 +31,6 @@ jobs:
       INTEROP_BROKER: ${{ matrix.broker }}
       INTEROP_HOST: 127.0.0.1
       INTEROP_PORT: 1883
-      INTEROP_TRACE: 1
     steps:
       - uses: actions/checkout@v4
 
