@@ -1,0 +1,129 @@
+name: Broker interop
+
+on:
+  pull_request:
+    paths:
+      - 'rumqttc/**'
+      - 'rumqttd/**'
+      - '.github/workflows/interop.yml'
+  push:
+    branches:
+      - main
+      - 'test/**'
+  workflow_dispatch:
+
+env:
+  RUSTFLAGS: "-D warnings"
+  CARGO_INCREMENTAL: 0
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  interop:
+    name: rumqttc <-> ${{ matrix.broker }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        broker: [emqx, hivemq, mosquitto, rumqttd]
+    env:
+      INTEROP_BROKER: ${{ matrix.broker }}
+      INTEROP_HOST: 127.0.0.1
+      INTEROP_PORT: 1883
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: interop
+
+      - name: Build tests (while the broker starts)
+        run: cargo test -p rumqttc --test broker_interop --no-run
+
+      - name: Start EMQX
+        if: matrix.broker == 'emqx'
+        run: |
+          # The default listener stays anonymous; the global chain (SCRAM) then only applies
+          # to the extra listener created below.
+          docker run -d --name broker -p 1883:1883 -p 1884:1884 -p 18083:18083 \
+            -e EMQX_LISTENERS__TCP__DEFAULT__ENABLE_AUTHN=false emqx/emqx:5.8.6
+          for i in $(seq 1 60); do
+            curl -sf http://127.0.0.1:18083/status >/dev/null && break; sleep 2
+          done
+          api() {  # api METHOD PATH JSON
+            curl -sS -o /tmp/resp -w '%{http_code}' -X "$1" "http://127.0.0.1:18083/api/v5$2" \
+              -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' -d "$3"
+          }
+          TOKEN=$(curl -sf -X POST http://127.0.0.1:18083/api/v5/login \
+            -H 'content-type: application/json' \
+            -d '{"username":"admin","password":"public"}' | jq -r .token)
+          # A second listener that requires MQTT 5 enhanced auth with SCRAM-SHA-256.
+          for step in \
+            'POST|/listeners|{"type":"tcp","name":"scram","bind":"0.0.0.0:1884"}' \
+            'POST|/authentication|{"mechanism":"scram","backend":"built_in_database","algorithm":"sha256","iteration_count":4096}' \
+            'POST|/authentication/scram:built_in_database/users|{"user_id":"rumqtt","password":"interop-secret"}'
+          do
+            IFS='|' read -r m p body <<< "$step"
+            code=$(api "$m" "$p" "$body"); echo "$m $p -> $code $(cat /tmp/resp)"
+            [[ $code == 2* ]] || exit 1
+          done
+          for i in $(seq 1 30); do nc -z 127.0.0.1 1884 && break; sleep 1; done
+          {
+            echo "INTEROP_SCRAM_PORT=1884"
+            echo "INTEROP_SCRAM_USER=rumqtt"
+            echo "INTEROP_SCRAM_PASSWORD=interop-secret"
+          } >> "$GITHUB_ENV"
+
+      - name: Start HiveMQ CE
+        if: matrix.broker == 'hivemq'
+        run: docker run -d --name broker -p 1883:1883 hivemq/hivemq-ce:latest
+
+      - name: Start Mosquitto
+        if: matrix.broker == 'mosquitto'
+        run: |
+          printf 'listener 1883\nallow_anonymous true\n' > /tmp/mosquitto.conf
+          docker run -d --name broker -p 1883:1883 \
+            -v /tmp/mosquitto.conf:/mosquitto/config/mosquitto.conf eclipse-mosquitto:2
+
+      - name: Start rumqttd (3.1.1 on 1883, MQTT 5 on 1884)
+        if: matrix.broker == 'rumqttd'
+        run: |
+          cargo build -p rumqttd --bin rumqttd
+          nohup ./target/debug/rumqttd -c rumqttd/rumqttd.toml > /tmp/rumqttd.log 2>&1 &
+          # Keep the "broker logs" step uniform.
+          docker run -d --name broker -v /tmp:/logs alpine sh -c 'tail -F /logs/rumqttd.log'
+
+      - name: Wait for the broker to answer MQTT
+        # A TCP check is not enough: Docker's port proxy accepts before the broker does.
+        run: |
+          for i in $(seq 1 90); do
+            python3 - <<'PY' && exit 0
+          import socket, sys
+          try:
+              s = socket.create_connection(("127.0.0.1", 1883), timeout=2)
+              s.sendall(bytes([0x10, 12, 0, 4]) + b"MQTT" + bytes([4, 2, 0, 60, 0, 0]))
+              sys.exit(0 if s.recv(1)[:1] == b"\x20" else 1)
+          except OSError:
+              sys.exit(1)
+          PY
+            sleep 1
+          done
+          docker logs broker; exit 1
+
+      - name: Interop tests
+        if: matrix.broker != 'rumqttd'
+        run: cargo test -p rumqttc --test broker_interop -- --nocapture --test-threads=1
+
+      - name: Interop tests (rumqttd serves each protocol on its own port)
+        if: matrix.broker == 'rumqttd'
+        run: |
+          cargo test -p rumqttc --test broker_interop v4:: -- --nocapture --test-threads=1
+          INTEROP_PORT=1884 cargo test -p rumqttc --test broker_interop v5:: -- --nocapture --test-threads=1
+
+      - name: Broker logs
+        if: always()
+        run: docker logs broker 2>&1 | tail -200

@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `Protocol::is_mqtt5()` (default `false`) and `LinkBuilder::persist_session()`, so links
+  can keep a session alive independently of Clean Start.
 - Post-quantum authentication for rustls listeners: new `signatures` option in the `tls`
   section (`"default"` | `"post-quantum-only"`). `"post-quantum-only"` accepts only ML-DSA
   (FIPS 204) signatures for certificate chains and CertificateVerify, and refuses to start
@@ -34,6 +36,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Deprecated
 ### Removed
 ### Fixed 
+- Messages were delivered at the subscription's QoS, upgrading QoS 0/1 publishes to QoS 2.
+  Delivery QoS is now min(publish QoS, granted QoS) [MQTT-3.8.4-8], and QoS 0 deliveries no
+  longer take a packet id or an inflight slot.
+- MQTT 5 sessions: whether a session outlives the connection now follows Session Expiry
+  Interval (> 0) instead of Clean Start (§3.1.2.4, §3.1.2.11.2). Previously a client
+  connecting with Clean Start = 1 and an expiry lost its session at disconnect, and one
+  connecting with Clean Start = 0 and no expiry kept it forever. MQTT 3.1.1 is unchanged.
+  The expiry interval itself is not timed yet: a kept session lives until reused.
 - `matches()` panicked when a published topic started with a multi-byte UTF-8 character;
   any client could crash the router with such a PUBLISH while a subscription existed.
 - v5 decoder: server-only packets (CONNACK, UNSUBACK, AUTH) sent by a client hit

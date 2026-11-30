@@ -109,29 +109,25 @@ impl Outgoing {
     }
 
     /// Push packets to the outgoing buffer.
+    /// Queue publishes for this connection. Each publish's own QoS (already
+    /// min(publish, granted)) decides whether it gets a pkid and an inflight slot, so one
+    /// subscription can mix QoS 0, 1 and 2 deliveries.
     pub fn push_forwards(
         &mut self,
         publishes: impl Iterator<Item = Forward>,
-        qos: u8,
         filter_idx: usize,
     ) -> (usize, usize) {
         let mut buffer = self.data_buffer.lock();
-        let publishes = publishes;
-
-        if qos == 0 {
-            for p in publishes {
-                self.meter.publish_count += 1;
-                buffer.push_back(Notification::Forward(p));
-                // self.meter.total_size += p.len();
-            }
-
-            // self.meter.update_data_rate(total_size);
-            let buffer_count = buffer.len();
-            let inflight_count = self.inflight_buffer.len();
-            return (buffer_count, inflight_count);
-        }
 
         for mut p in publishes {
+            self.meter.publish_count += 1;
+
+            if p.publish.qos == crate::protocol::QoS::AtMostOnce {
+                p.publish.pkid = 0;
+                buffer.push_back(Notification::Forward(p));
+                continue;
+            }
+
             // Index and pkid of current outgoing packet
             self.last_pkid += 1;
             p.publish.pkid = self.last_pkid;
@@ -144,7 +140,6 @@ impl Outgoing {
                 self.last_pkid = 0;
             }
 
-            self.meter.publish_count += 1;
             self.meter.total_size += p.publish.topic.len() + p.publish.payload.len();
             buffer.push_back(Notification::Forward(p));
         }
@@ -243,6 +238,58 @@ mod test {
 
         outgoing.inflight_buffer.extend(buf);
         assert_eq!(outgoing.retransmission_map(), result);
+    }
+
+    #[test]
+    fn push_forwards_tracks_only_qos1_and_qos2() {
+        use crate::protocol::{Publish, QoS};
+        use crate::router::Forward;
+        use crate::Notification;
+
+        let forward = |qos, n: u64| Forward {
+            cursor: Some((0, n)),
+            size: 0,
+            publish: Publish {
+                dup: false,
+                retain: false,
+                pkid: 0,
+                qos,
+                topic: "t".into(),
+                payload: vec![n as u8].into(),
+            },
+            properties: None,
+        };
+        let (mut outgoing, _rx) = Outgoing::new("c".to_owned());
+        let batch = vec![
+            forward(QoS::AtMostOnce, 1),
+            forward(QoS::AtLeastOnce, 2),
+            forward(QoS::AtMostOnce, 3),
+            forward(QoS::ExactlyOnce, 4),
+        ];
+        let (queued, inflight) = outgoing.push_forwards(batch.into_iter(), 7);
+        assert_eq!((queued, inflight), (4, 2));
+
+        let pkids: Vec<(QoS, u16)> = outgoing
+            .data_buffer
+            .lock()
+            .iter()
+            .map(|n| match n {
+                Notification::Forward(f) => (f.publish.qos, f.publish.pkid),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            pkids,
+            vec![
+                (QoS::AtMostOnce, 0),
+                (QoS::AtLeastOnce, 1),
+                (QoS::AtMostOnce, 0),
+                (QoS::ExactlyOnce, 2),
+            ]
+        );
+        assert_eq!(outgoing.register_ack(1), Some(()));
+        assert_eq!(outgoing.register_ack(2), Some(()));
+        assert_eq!(outgoing.free_slots(), MAX_INFLIGHT);
     }
 
     // use super::{Outgoing, MAX_INFLIGHT};

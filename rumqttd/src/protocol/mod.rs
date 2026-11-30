@@ -744,6 +744,12 @@ pub enum Error {
 pub trait Protocol {
     fn read_mut(&mut self, stream: &mut BytesMut, max_size: usize) -> Result<Packet, Error>;
     fn write(&self, packet: Packet, write: &mut BytesMut) -> Result<usize, Error>;
+
+    /// MQTT 5 separates Clean Start (discard an existing session at connect) from the
+    /// session's lifetime (Session Expiry Interval); 3.1.1 ties both to Clean Session.
+    fn is_mqtt5(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

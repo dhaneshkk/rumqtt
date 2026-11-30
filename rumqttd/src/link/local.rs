@@ -43,6 +43,8 @@ pub struct LinkBuilder<'a> {
     router_tx: Sender<(ConnectionId, Event)>,
     // true by default
     clean_session: bool,
+    // defaults to !clean_session (MQTT 3.1.1 semantics)
+    persist_session: Option<bool>,
     last_will: Option<LastWill>,
     last_will_properties: Option<LastWillProperties>,
     // false by default
@@ -58,6 +60,7 @@ impl<'a> LinkBuilder<'a> {
             router_tx,
             tenant_id: None,
             clean_session: true,
+            persist_session: None,
             last_will: None,
             last_will_properties: None,
             dynamic_filters: false,
@@ -93,6 +96,13 @@ impl<'a> LinkBuilder<'a> {
         self
     }
 
+    /// Keep the session after disconnect. Defaults to `!clean_session`; MQTT 5 links set it
+    /// from the Session Expiry Interval instead.
+    pub fn persist_session(mut self, persist: bool) -> Self {
+        self.persist_session = Some(persist);
+        self
+    }
+
     pub fn dynamic_filters(mut self, dynamic_filters: bool) -> Self {
         self.dynamic_filters = dynamic_filters;
         self
@@ -107,6 +117,10 @@ impl<'a> LinkBuilder<'a> {
             self.clean_session,
             self.dynamic_filters,
         );
+
+        if let Some(persist) = self.persist_session {
+            connection.persist_session = persist;
+        }
 
         connection
             .last_will(self.last_will, self.last_will_properties)
