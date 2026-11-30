@@ -52,6 +52,8 @@ validate-tenant-prefix = ["verify-client-cert"]
 allow-duplicate-clientid = []
 
 [dev-dependencies]
+rumqttc = { path = "../rumqttc" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 pretty_env_logger = "0.5.0"
 config = "0.14"
 pretty_assertions = "1.4.0"

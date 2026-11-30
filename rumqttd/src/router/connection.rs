@@ -17,8 +17,10 @@ pub struct Connection {
     pub tenant_prefix: Option<String>,
     /// Dynamically create subscription filters incase they didn't exist during a publish
     pub dynamic_filters: bool,
-    /// Clean session
+    /// Clean session (3.1.1) / Clean Start (5): discard any saved session at connect
     pub clean: bool,
+    /// Keep the session after disconnect: `!clean` on 3.1.1, Session Expiry > 0 on MQTT 5
+    pub(crate) persist_session: bool,
     /// Subscriptions
     pub subscriptions: HashSet<Filter>,
     /// Last will of this connection
@@ -59,6 +61,7 @@ impl Connection {
             tenant_prefix,
             dynamic_filters,
             clean,
+            persist_session: !clean,
             subscriptions: HashSet::default(),
             last_will: None,
             last_will_properties: None,

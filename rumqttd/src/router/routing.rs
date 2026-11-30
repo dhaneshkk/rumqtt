@@ -495,7 +495,7 @@ impl Router {
         }
 
         // Save state for persistent sessions
-        if !connection.clean {
+        if connection.persist_session {
             // Add inflight data requests back to tracker
             inflight_data_requests
                 .into_iter()
@@ -1561,7 +1561,8 @@ fn forward_device_data(
     let forwards = publishes
         .into_iter()
         .map(|((mut publish, mut properties), offset)| {
-            publish.qos = protocol::qos(qos).unwrap();
+            // Deliver at min(publish QoS, granted QoS) [MQTT-3.8.4-8]; never upgrade.
+            publish.qos = protocol::qos(qos.min(publish.qos as u8)).unwrap();
 
             // if there is some topic alias to use, set it in publish properties
             if topic_alias.is_some() {
@@ -1590,7 +1591,7 @@ fn forward_device_data(
             }
         });
 
-    let (len, inflight) = outgoing.push_forwards(forwards, qos, filter_idx);
+    let (len, inflight) = outgoing.push_forwards(forwards, filter_idx);
 
     debug!(
         inflight_count = inflight,

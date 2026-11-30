@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'rumqttc/**'
+      - 'rumqttd/**'
       - '.github/workflows/interop.yml'
   push:
     branches:
@@ -26,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        broker: [emqx, hivemq, mosquitto]
+        broker: [emqx, hivemq, mosquitto, rumqttd]
     env:
       INTEROP_BROKER: ${{ matrix.broker }}
       INTEROP_HOST: 127.0.0.1
@@ -88,6 +89,14 @@ jobs:
           docker run -d --name broker -p 1883:1883 \
             -v /tmp/mosquitto.conf:/mosquitto/config/mosquitto.conf eclipse-mosquitto:2
 
+      - name: Start rumqttd (3.1.1 on 1883, MQTT 5 on 1884)
+        if: matrix.broker == 'rumqttd'
+        run: |
+          cargo build -p rumqttd --bin rumqttd
+          nohup ./target/debug/rumqttd -c rumqttd/rumqttd.toml > /tmp/rumqttd.log 2>&1 &
+          # Keep the "broker logs" step uniform.
+          docker run -d --name broker -v /tmp:/logs alpine sh -c 'tail -F /logs/rumqttd.log'
+
       - name: Wait for the broker to answer MQTT
         # A TCP check is not enough: Docker's port proxy accepts before the broker does.
         run: |
@@ -106,7 +115,14 @@ jobs:
           docker logs broker; exit 1
 
       - name: Interop tests
+        if: matrix.broker != 'rumqttd'
         run: cargo test -p rumqttc --test broker_interop -- --nocapture --test-threads=1
+
+      - name: Interop tests (rumqttd serves each protocol on its own port)
+        if: matrix.broker == 'rumqttd'
+        run: |
+          cargo test -p rumqttc --test broker_interop v4:: -- --nocapture --test-threads=1
+          INTEROP_PORT=1884 cargo test -p rumqttc --test broker_interop v5:: -- --nocapture --test-threads=1
 
       - name: Broker logs
         if: always()

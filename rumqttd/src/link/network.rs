@@ -43,6 +43,10 @@ pub struct Network<P> {
 }
 
 impl<P: Protocol> Network<P> {
+    pub fn protocol(&self) -> &P {
+        &self.protocol
+    }
+
     pub fn new(
         socket: Box<dyn N>,
         max_incoming_size: usize,
