@@ -45,6 +45,8 @@ pub struct LinkBuilder<'a> {
     clean_session: bool,
     // defaults to !clean_session (MQTT 3.1.1 semantics)
     persist_session: Option<bool>,
+    // MQTT 5 Session Expiry Interval in seconds; None = 3.1.1 link
+    session_expiry_interval: Option<u32>,
     last_will: Option<LastWill>,
     last_will_properties: Option<LastWillProperties>,
     // false by default
@@ -61,6 +63,7 @@ impl<'a> LinkBuilder<'a> {
             tenant_id: None,
             clean_session: true,
             persist_session: None,
+            session_expiry_interval: None,
             last_will: None,
             last_will_properties: None,
             dynamic_filters: false,
@@ -103,6 +106,14 @@ impl<'a> LinkBuilder<'a> {
         self
     }
 
+    /// Mark this as an MQTT 5 link with the given Session Expiry Interval (seconds). The
+    /// session is kept after disconnect iff the interval is > 0, for that long
+    /// (0xFFFFFFFF = no limit), and the broker may send DISCONNECT with a reason code.
+    pub fn session_expiry_interval(mut self, seconds: u32) -> Self {
+        self.session_expiry_interval = Some(seconds);
+        self
+    }
+
     pub fn dynamic_filters(mut self, dynamic_filters: bool) -> Self {
         self.dynamic_filters = dynamic_filters;
         self
@@ -118,6 +129,11 @@ impl<'a> LinkBuilder<'a> {
             self.dynamic_filters,
         );
 
+        if let Some(seconds) = self.session_expiry_interval {
+            connection.mqtt5 = true;
+            connection.persist_session = seconds > 0;
+            connection.session_expiry = crate::router::session_expiry(seconds);
+        }
         if let Some(persist) = self.persist_session {
             connection.persist_session = persist;
         }

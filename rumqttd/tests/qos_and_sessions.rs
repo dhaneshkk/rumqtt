@@ -5,7 +5,10 @@
 //! * MQTT 5 session lifetime follows Session Expiry Interval, not Clean Start
 //!   (§3.1.2.4, §3.1.2.11.2) — rumqttd used to drop the session of a client that connected
 //!   with Clean Start = 1 even when it asked for an expiry;
-//! * MQTT 3.1.1 Clean Session semantics are unchanged.
+//! * MQTT 3.1.1 Clean Session semantics are unchanged;
+//! * a kept MQTT 5 session expires after its Session Expiry Interval, which DISCONNECT may
+//!   change (but not from 0);
+//! * on session takeover an MQTT 5 client gets DISCONNECT 0x8E, a 3.1.1 client none.
 
 use std::net::TcpListener;
 use std::sync::OnceLock;
@@ -155,6 +158,39 @@ mod v4 {
     }
 }
 
+mod v4_takeover {
+    use super::*;
+    use rumqttc::{AsyncClient, Event, MqttOptions, Packet};
+
+    /// MQTT 3.1.1 servers never send DISCONNECT: the old connection is just closed.
+    #[tokio::test]
+    #[cfg_attr(feature = "allow-duplicate-clientid", ignore = "takeover disabled by feature")]
+    async fn takeover_closes_without_disconnect_packet() {
+        let id = uniq("v4-takeover");
+        let connect = || AsyncClient::new(MqttOptions::new(&id, "127.0.0.1", broker().v4), 10);
+        let (_c1, mut ev1) = connect();
+        loop {
+            if let Event::Incoming(Packet::ConnAck(_)) = ev1.poll().await.unwrap() {
+                break;
+            }
+        }
+        let (_c2, mut ev2) = connect();
+        tokio::spawn(async move { while ev2.poll().await.is_ok() {} });
+        let ended = timeout(WAIT, async {
+            loop {
+                match ev1.poll().await {
+                    Ok(Event::Incoming(Packet::Disconnect)) => return Err("got DISCONNECT"),
+                    Ok(_) => {}
+                    Err(_) => return Ok(()),
+                }
+            }
+        })
+        .await
+        .expect("old connection was not closed");
+        assert_eq!(ended, Ok(()));
+    }
+}
+
 mod v5 {
     use super::*;
     use rumqttc::v5::mqttbytes::v5::Packet;
@@ -288,6 +324,107 @@ mod v5 {
         assert!(
             !present,
             "Clean Start = 1 must discard the existing session"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(feature = "allow-duplicate-clientid", ignore = "takeover disabled by feature")]
+    async fn takeover_sends_session_taken_over() {
+        use rumqttc::v5::mqttbytes::v5::DisconnectReasonCode;
+        use rumqttc::v5::{ConnectionError, StateError};
+        let id = uniq("v5-takeover");
+        let (_c1, mut ev1, _) = connect(&id, true, None).await;
+        let (_c2, mut ev2, _) = connect(&id, true, None).await;
+        tokio::spawn(async move { while ev2.poll().await.is_ok() {} });
+        let err = timeout(WAIT, async {
+            loop {
+                if let Err(e) = ev1.poll().await {
+                    return e;
+                }
+            }
+        })
+        .await
+        .expect("old connection was not closed");
+        match err {
+            ConnectionError::MqttState(StateError::ServerDisconnect { reason_code, .. }) => {
+                assert_eq!(reason_code, DisconnectReasonCode::SessionTakenOver)
+            }
+            other => panic!("expected DISCONNECT 0x8E, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn kept_session_expires_after_its_interval() {
+        let id = uniq("v5-expires");
+        let (c, ev, _) = connect(&id, true, Some(1)).await;
+        close(c, ev).await;
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        let (_c, _ev, present) = connect(&id, false, Some(1)).await;
+        assert!(
+            !present,
+            "a session must end once its expiry interval has passed"
+        );
+    }
+
+    #[tokio::test]
+    async fn unexpired_session_survives_its_interval_boundary() {
+        let id = uniq("v5-not-yet");
+        let (c, ev, _) = connect(&id, true, Some(30)).await;
+        close(c, ev).await;
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let (_c, _ev, present) = connect(&id, false, Some(30)).await;
+        assert!(present);
+    }
+
+    /// Raw MQTT 5 CONNECT (Clean Start 0, given expiry) then DISCONNECT carrying a
+    /// Session Expiry Interval property: rumqttc cannot send DISCONNECT properties.
+    fn raw_connect_then_disconnect(id: &str, connect_expiry: u32, disconnect_expiry: u32) {
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", broker().v5)).unwrap();
+        s.set_read_timeout(Some(WAIT)).unwrap();
+        let mut var = vec![0, 4, b'M', b'Q', b'T', b'T', 5, 0x00, 0, 60];
+        var.extend([5, 0x11]);
+        var.extend(connect_expiry.to_be_bytes());
+        var.extend((id.len() as u16).to_be_bytes());
+        var.extend(id.as_bytes());
+        assert!(var.len() < 128);
+        let mut pkt = vec![0x10, var.len() as u8];
+        pkt.extend(var);
+        s.write_all(&pkt).unwrap();
+        let mut head = [0u8; 2];
+        s.read_exact(&mut head).unwrap();
+        assert_eq!(head[0], 0x20, "expected CONNACK");
+        let mut rest = vec![0u8; head[1] as usize];
+        s.read_exact(&mut rest).unwrap();
+        let mut disc = vec![0xE0, 7, 0x00, 5, 0x11];
+        disc.extend(disconnect_expiry.to_be_bytes());
+        s.write_all(&disc).unwrap();
+        // The broker closes the connection after DISCONNECT.
+        let mut buf = [0u8; 16];
+        let _ = s.read(&mut buf);
+    }
+
+    #[tokio::test]
+    async fn disconnect_can_end_a_kept_session() {
+        let id = uniq("v5-disc0");
+        raw_connect_then_disconnect(&id, 60, 0);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (_c, _ev, present) = connect(&id, false, Some(60)).await;
+        assert!(
+            !present,
+            "DISCONNECT with Session Expiry 0 ends the session"
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnect_cannot_extend_a_zero_expiry() {
+        let id = uniq("v5-disc-extend");
+        raw_connect_then_disconnect(&id, 0, 60);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (_c, _ev, present) = connect(&id, false, Some(60)).await;
+        assert!(
+            !present,
+            "Session Expiry 0 at CONNECT cannot be raised at DISCONNECT"
         );
     }
 }

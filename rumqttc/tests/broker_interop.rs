@@ -306,8 +306,8 @@ mod v5 {
             ConnectionError::MqttState(StateError::ServerDisconnect { reason_code, .. }) => {
                 assert_eq!(reason_code, DisconnectReasonCode::SessionTakenOver, "[{b}]")
             }
-            // Some brokers just close the socket instead of sending DISCONNECT.
-            other => eprintln!("[{b}] first client ended with {other:?} (no DISCONNECT sent)"),
+            // MQTT 5 §3.1.4: the server sends DISCONNECT 0x8E to the existing client.
+            other => panic!("[{b}] expected DISCONNECT 0x8E, first client ended with {other:?}"),
         }
     }
 

@@ -93,23 +93,20 @@ impl<P: Protocol> RemoteLink<P> {
         // the Will Delay Interval has passed or the Session ends, whichever happens first
         let will_delay_interval = min(session_expiry, delay_interval);
 
-        // MQTT 5: the session outlives the connection iff Session Expiry Interval > 0,
-        // whatever Clean Start says (§3.1.2.4, §3.1.2.11.2). 3.1.1: iff !Clean Session.
-        let persist_session = if network.protocol().is_mqtt5() {
-            session_expiry > 0
-        } else {
-            !clean_session
-        };
-
-        let (link_tx, link_rx, notification) = LinkBuilder::new(client_id, router_tx)
+        let mut builder = LinkBuilder::new(client_id, router_tx)
             .tenant_id(tenant_id)
             .clean_session(clean_session)
-            .persist_session(persist_session)
             .last_will(lastwill)
             .last_will_properties(lastwill_props)
             .dynamic_filters(dynamic_filters)
-            .topic_alias_max(topic_alias_max.unwrap_or(0))
-            .build()?;
+            .topic_alias_max(topic_alias_max.unwrap_or(0));
+        // MQTT 5: the session outlives the connection iff Session Expiry Interval > 0, for
+        // that long, whatever Clean Start says (§3.1.2.4, §3.1.2.11.2). 3.1.1: iff
+        // !Clean Session, with no time limit.
+        if network.protocol().is_mqtt5() {
+            builder = builder.session_expiry_interval(session_expiry);
+        }
+        let (link_tx, link_rx, notification) = builder.build()?;
 
         let id = link_rx.id();
         Span::current().record("connection_id", id);
